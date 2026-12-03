@@ -3,13 +3,7 @@ name: Sync Feishu to Dida
 on:
   schedule:
     - cron: '0 */2 * * *'  # UTC时区，每2小时执行一次
-  workflow_dispatch:        # 手动触发默认预演；execute=true 才真实写入
-    inputs:
-      execute:
-        description: "真实执行同步（会更新/删除滴答任务）"
-        required: true
-        default: false
-        type: boolean
+  workflow_dispatch:        # 支持手动触发
 
 permissions:
   contents: write            # 允许自动提交 mapping.json
@@ -30,24 +24,33 @@ jobs:
           # ── 飞书 API 凭据 ──
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_USER_REFRESH_TOKEN: ${{ secrets.FEISHU_USER_REFRESH_TOKEN }}
+          FEISHU_REFRESH_TOKEN_OUT: /tmp/feishu_next_refresh_token
           # ── 滴答凭据（5 个） ──
           DIDA_CLIENT_ID: ${{ secrets.DIDA_CLIENT_ID }}
           DIDA_CLIENT_SECRET: ${{ secrets.DIDA_CLIENT_SECRET }}
           DIDA_TOKEN: ${{ secrets.DIDA_TOKEN }}
           DIDA_REFRESH_TOKEN: ${{ secrets.DIDA_REFRESH_TOKEN }}
           DIDA_PROJECT_ID: ${{ secrets.DIDA_PROJECT_ID }}
+        run: python sync.py --run --json
+
+      - name: Rotate FEISHU_USER_REFRESH_TOKEN secret
+        if: always() && env.GH_SECRET_PAT != ''
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRET_PAT }}
+          GH_SECRET_PAT: ${{ secrets.GH_SECRET_PAT }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.execute }}" != "true" ]]; then
-            python sync.py --json
-          else
-            python sync.py --run --json
+          if [ -s /tmp/feishu_next_refresh_token ]; then
+            gh secret set FEISHU_USER_REFRESH_TOKEN --repo "${{ github.repository }}" < /tmp/feishu_next_refresh_token
+            rm -f /tmp/feishu_next_refresh_token
+            echo "FEISHU_USER_REFRESH_TOKEN rotated successfully."
           fi
 
       - name: Commit mapping changes
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-          git add state/mapping.json
-          git diff --cached --quiet || git commit -m "Auto: update mapping.json [skip ci]"
+          git add state/mapping.json state/task_mapping.json 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "Auto: update sync mappings [skip ci]"
           git push
         if: always()

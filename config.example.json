@@ -37,6 +37,14 @@
     "project_id": "",
     "dida_status_field": ""
   },
+  "feishu": {
+    "app_id": "",
+    "app_secret": "",
+    "user_access_token": "",
+    "user_refresh_token": "",
+    "user_redirect_uri": "http://localhost:38001/callback",
+    "task_scope": "task:task:read offline_access"
+  },
   "dida": {
     "api_base": "https://api.dida365.com/open/v1",
     "token": "",

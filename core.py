@@ -3,7 +3,6 @@ import json
 import shutil
 import subprocess
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -12,6 +11,7 @@ CFG_FILE = ROOT / "config.json"
 STATE = ROOT / "state"
 STATE.mkdir(exist_ok=True)
 MAP_FILE = STATE / "mapping.json"
+TASK_MAP_FILE = STATE / "task_mapping.json"
 CAPTURED_FILE = STATE / "captured.json"
 
 # ── 所有非敏感配置直接写死在此，无需 config.json ──
@@ -43,6 +43,15 @@ _BUILTIN = {
         "priority_map": {"高优先级": 5, "中优先级": 3, "低优先级": 1},
         "project_id": "",       # ← 填你的滴答清单项目 ID
         "dida_status_field": "",
+    },
+    "feishu": {
+        "app_id": "",
+        "app_secret": "",
+        "user_access_token": "",
+        "user_refresh_token": "",
+        "user_redirect_uri": "http://localhost:38001/callback",
+        "task_scope": "task:task:read offline_access",
+        "refresh_token_out": "",
     },
     "dida": {
         "api_base": "https://api.dida365.com/open/v1",
@@ -83,6 +92,9 @@ def cfg():
         "DIDA_PROJECT_ID": ("sync", "project_id"),
         "FEISHU_APP_ID": ("feishu", "app_id"),
         "FEISHU_APP_SECRET": ("feishu", "app_secret"),
+        "FEISHU_USER_ACCESS_TOKEN": ("feishu", "user_access_token"),
+        "FEISHU_USER_REFRESH_TOKEN": ("feishu", "user_refresh_token"),
+        "FEISHU_REFRESH_TOKEN_OUT": ("feishu", "refresh_token_out"),
     }
     for env_key, (section, field) in env_map.items():
         val = os.getenv(env_key)
@@ -109,15 +121,16 @@ def _write(path, obj):
 # ── 飞书 Base HTTP API（替代 lark-cli，适用于 GitHub Actions） ──
 
 _feishu_token_cache = {"token": "", "expires": 0.0}
+_feishu_user_token_cache = {"token": "", "expires": 0.0}
 
 
 def _feishu_token():
-    import os
     now = time.time()
     if _feishu_token_cache["token"] and _feishu_token_cache["expires"] > now + 60:
         return _feishu_token_cache["token"]
-    app_id = (os.getenv("FEISHU_APP_ID", "") or "").strip()
-    app_secret = (os.getenv("FEISHU_APP_SECRET", "") or "").strip()
+    f = cfg().get("feishu") or {}
+    app_id = (f.get("app_id") or "").strip()
+    app_secret = (f.get("app_secret") or "").strip()
     if not app_id or not app_secret:
         raise RuntimeError("FEISHU_APP_ID / FEISHU_APP_SECRET 环境变量未设置")
     req = urllib.request.Request(
@@ -135,12 +148,49 @@ def _feishu_token():
     return _feishu_token_cache["token"]
 
 
-def _feishu_api(method, path, body=None):
-    token = _feishu_token()
+def _feishu_user_token():
+    """获取飞书 user_access_token：优先用 refresh_token 滚动刷新并落盘/输出。"""
+    now = time.time()
+    if _feishu_user_token_cache["token"] and _feishu_user_token_cache["expires"] > now + 60:
+        return _feishu_user_token_cache["token"]
+    f = cfg().get("feishu") or {}
+    app_id = (f.get("app_id") or "").strip()
+    app_secret = (f.get("app_secret") or "").strip()
+    rt = (f.get("user_refresh_token") or "").strip()
+    at = (f.get("user_access_token") or "").strip()
+    out_file = (f.get("refresh_token_out") or "").strip() or None
+    if rt and app_id and app_secret:
+        from feishu_oauth import refresh_feishu_user_token
+        res = refresh_feishu_user_token(app_id, app_secret, rt, out_file=out_file)
+        _feishu_user_token_cache["token"] = res["access_token"]
+        _feishu_user_token_cache["expires"] = now + res["expires_in"]
+        # 本地开发若存在 config.json 且未走环境变量，则顺带回写最新令牌
+        import os
+        if CFG_FILE.exists() and not os.getenv("FEISHU_USER_REFRESH_TOKEN"):
+            try:
+                local = json.loads(CFG_FILE.read_text(encoding="utf-8"))
+                lf = local.setdefault("feishu", {})
+                lf["user_access_token"] = res["access_token"]
+                if res.get("refresh_token"):
+                    lf["user_refresh_token"] = res["refresh_token"]
+                lf["user_token_obtained_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                _write(CFG_FILE, local)
+            except Exception:
+                pass
+        return _feishu_user_token_cache["token"]
+    if at:
+        _feishu_user_token_cache["token"] = at
+        _feishu_user_token_cache["expires"] = now + 1800
+        return at
+    raise RuntimeError("未配置 FEISHU_USER_REFRESH_TOKEN / FEISHU_USER_ACCESS_TOKEN")
+
+
+def _feishu_api(method, path, body=None, token=None):
+    tok = token or _feishu_token()
     url = "https://open.feishu.cn/open-apis" + path
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": "Bearer " + token,
+        "Authorization": "Bearer " + tok,
         "Content-Type": "application/json; charset=utf-8",
     })
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -188,25 +238,364 @@ def _normalize_field(v):
     return v
 
 
+def _extract_url_link(v):
+    """提取多维表格 URL 字段中的原始链接，供 guid 兜底匹配。"""
+    if isinstance(v, dict):
+        return (v.get("link") or v.get("text") or "").strip()
+    if isinstance(v, str):
+        import re
+        m = re.search(r"\((https?://[^)]+)\)", v)
+        if m:
+            return m.group(1).strip()
+        return v.strip()
+    return ""
+
+
+def _feishu_list_via_cli():
+    """本地未配 FEISHU_APP_ID/SECRET 时，回退用本机 lark-cli 读取多维表格记录。"""
+    c = cfg()
+    manifest = lark([
+        "+record-list",
+        "--base-token", c["base_token"],
+        "--table-id", c["table_id"],
+        "--format", "ndjson",
+    ])
+    rec_file = Path(manifest["record_file"])
+    man_file = Path(manifest.get("manifest_file") or "")
+    records = []
+    try:
+        if rec_file.exists():
+            for line in rec_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                row = {"record_id": item["record_id"]}
+                fields = item.get("fields") or item
+                for k, v in fields.items():
+                    if k == "record_id":
+                        continue
+                    row[k] = _normalize_field(v)
+                    if k == c["fields"]["url"]:
+                        row["_url_link"] = _extract_url_link(v)
+                records.append(row)
+    finally:
+        for p in (rec_file, man_file):
+            try:
+                if p and p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+    return records
+
+
 def feishu_list():
     c = cfg()
+    f = c.get("feishu") or {}
+    if not (f.get("app_id") and f.get("app_secret")) and shutil.which("lark-cli"):
+        return _feishu_list_via_cli()
     app_token, table_id = c["base_token"], c["table_id"]
     records, page_token = [], ""
     while True:
         path = "/bitable/v1/apps/%s/tables/%s/records/search?page_size=500" % (app_token, table_id)
         if page_token:
             path += "&page_token=" + page_token
-        # 读取全部记录，后续才能同步完成状态并识别无效/已删除的源记录。
+        # 不在 API 查询层过滤状态：同步需要看到已完成、已失效以及映射记录，
+        # 才能更新完成状态并清理被删除/失效的滴答任务。
         data = _feishu_api("POST", path, {"automatic_fields": False})
         for item in data.get("items", []):
             row = {"record_id": item["record_id"]}
             for k, v in item.get("fields", {}).items():
                 row[k] = _normalize_field(v)
+                if k == c["fields"]["url"]:
+                    row["_url_link"] = _extract_url_link(v)
             records.append(row)
         if not data.get("has_more") or not data.get("page_token"):
             break
         page_token = data["page_token"]
     return records
+
+
+# ── 阶段 1：飞书原生任务 → 飞书多维表格「待办任务」 ──
+
+
+def _parse_task_due_ms(task):
+    due = task.get("due") or {}
+    ts = due.get("timestamp")
+    if ts is not None and str(ts).strip():
+        try:
+            return int(str(ts).strip())
+        except ValueError:
+            pass
+    due_at = (task.get("due_at") or "").strip()
+    if due_at:
+        import datetime
+        try:
+            dt = datetime.datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+            return int(dt.timestamp() * 1000)
+        except Exception:
+            pass
+    return None
+
+
+def _normalize_feishu_task(task):
+    guid = (task.get("guid") or task.get("task_guid") or "").strip()
+    summary = (task.get("summary") or "").strip()
+    description = (task.get("description") or "").strip()
+    url = (task.get("url") or "").strip()
+    if not url and guid:
+        url = "https://applink.feishu.cn/client/todo/detail?guid=" + guid
+    status_str = (task.get("status") or "").strip().lower()
+    completed = bool(
+        task.get("completed") is True
+        or status_str == "done"
+        or (task.get("completed_at") and str(task.get("completed_at")).strip() not in ("", "0"))
+    )
+    due_ms = _parse_task_due_ms(task)
+    return {
+        "guid": guid,
+        "summary": summary,
+        "description": description,
+        "url": url,
+        "due_ms": due_ms,
+        "completed": completed,
+    }
+
+
+def _feishu_list_tasks_api():
+    """通过飞书 Task v2 HTTP API（user_access_token）拉取与我相关的全部任务。"""
+    import urllib.error
+    token = _feishu_user_token()
+    # 优先使用 list_related_task（覆盖我创建 / 我负责 / 我关注，含未完成与已完成）
+    endpoints = [
+        ("/task/v2/task_v2/list_related_task?page_size=100&user_id_type=open_id", "list_related_task"),
+        ("/task/v2/tasks?type=my_tasks&page_size=50&user_id_type=open_id", "my_tasks"),
+    ]
+    last_err = None
+    for base_path, mode_name in endpoints:
+        tasks, page_token = [], ""
+        try:
+            for _ in range(40):
+                path = base_path + ("&page_token=" + page_token if page_token else "")
+                data = _feishu_api("GET", path, token=token)
+                tasks.extend(data.get("items") or [])
+                if not data.get("has_more") or not data.get("page_token"):
+                    return [_normalize_feishu_task(t) for t in tasks if (t.get("guid") or t.get("task_guid"))], mode_name
+                page_token = data["page_token"]
+            return [_normalize_feishu_task(t) for t in tasks if (t.get("guid") or t.get("task_guid"))], mode_name
+        except (urllib.error.HTTPError, RuntimeError) as e:
+            last_err = e
+            continue
+    raise RuntimeError("飞书任务 API 读取失败: %s" % last_err)
+
+
+def _feishu_list_tasks_cli():
+    """本地开发兜底：使用本机已登录的 lark-cli 读取与我相关的全部飞书任务。"""
+    exe = shutil.which("lark-cli")
+    if not exe:
+        raise RuntimeError("lark-cli not found in PATH")
+    cmd = [exe, "task", "+get-related-tasks", "--as", "user", "--page-all", "--json"]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=90)
+    if r.returncode != 0:
+        raise RuntimeError("lark-cli task rc=%s: %s" % (r.returncode, (r.stderr or "")[:400]))
+    payload = json.loads(r.stdout)
+    if payload.get("ok") is False:
+        raise RuntimeError("lark-cli task: %s" % json.dumps(payload, ensure_ascii=False)[:400])
+    items = (payload.get("data") or {}).get("items") or []
+    return [_normalize_feishu_task(t) for t in items if (t.get("guid") or t.get("task_guid"))], "lark-cli"
+
+
+def feishu_list_tasks(source="auto"):
+    f = cfg().get("feishu") or {}
+    has_api_creds = bool(f.get("user_access_token") or (f.get("user_refresh_token") and f.get("app_id") and f.get("app_secret")))
+    if source == "api":
+        return _feishu_list_tasks_api()
+    if source == "cli":
+        return _feishu_list_tasks_cli()
+    if has_api_creds:
+        return _feishu_list_tasks_api()
+    if shutil.which("lark-cli"):
+        return _feishu_list_tasks_cli()
+    return None, "unconfigured"
+
+
+def _task_hash(task):
+    raw = json.dumps([
+        task["summary"],
+        task["description"],
+        task["url"],
+        task["due_ms"],
+        task["completed"],
+    ], ensure_ascii=False, sort_keys=True)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _extract_guid_from_row(row):
+    import re
+    link = row.get("_url_link") or ""
+    if link:
+        m = re.search(r"[?&]guid=([0-9a-fA-F-]{8,})", link)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
+    c = cfg()
+    f, d = c["fields"], c["capture"]
+    existing_status = _as_values((existing_row or {}).get(f["status"]))
+    if task["completed"]:
+        target_status = "已完成"
+    elif (not is_create) and ("进行中" in existing_status):
+        # 保护你在多维表格中手动标为“进行中”的任务，不被飞书未完成状态盖回“待办”
+        target_status = "进行中"
+    else:
+        target_status = d["default_status"]
+
+    fields = {
+        f["title"]: task["summary"],
+        f["content"]: task["description"],
+        f["status"]: target_status,
+    }
+    if task["url"]:
+        fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
+    if task["due_ms"] is not None:
+        fields[f["due"]] = task["due_ms"]
+    if is_create:
+        fields[f["disposition"]] = d["default_disposition"]
+        fields[f["priority"]] = d["default_priority"]
+    return fields
+
+
+def feishu_bitable_create(fields):
+    c = cfg()
+    data = _feishu_api(
+        "POST",
+        "/bitable/v1/apps/%s/tables/%s/records/batch_create" % (c["base_token"], c["table_id"]),
+        {"records": [{"fields": fields}]},
+    )
+    recs = data.get("records") or []
+    if not recs or not recs[0].get("record_id"):
+        raise RuntimeError("多维表格新建记录未返回 record_id")
+    return recs[0]["record_id"]
+
+
+def feishu_bitable_update(record_id, fields):
+    c = cfg()
+    _feishu_api(
+        "PUT",
+        "/bitable/v1/apps/%s/tables/%s/records/%s" % (c["base_token"], c["table_id"], record_id),
+        {"fields": fields},
+    )
+
+
+def sync_feishu_tasks_to_bitable(run=False, limit=0, source="auto"):
+    """阶段 1：将飞书原生任务（含历史已完成）幂等同步到飞书多维表格「待办任务」。"""
+    c = cfg()
+    f = c.get("feishu") or {}
+    tasks, mode = feishu_list_tasks(source=source)
+    if tasks is None:
+        return {
+            "stage": "feishu_tasks_to_bitable",
+            "skipped_stage": True,
+            "reason": "未配置 FEISHU_USER_REFRESH_TOKEN 且本机无 lark-cli，跳过阶段 1（不影响多维表格→滴答同步）",
+            "source_mode": mode,
+            "dry_run": True,
+            "scanned": 0,
+            "counts": {"create": 0, "update": 0, "skip": 0},
+            "plan": [],
+            "executed": [],
+            "errors": [],
+        }
+
+    rows = feishu_list()
+    row_by_id = {r["record_id"]: r for r in rows}
+    row_by_guid = {}
+    for r in rows:
+        g = _extract_guid_from_row(r)
+        if g:
+            row_by_guid[g] = r
+
+    mapping = _read(TASK_MAP_FILE, {})
+    plan = []
+    blank = []
+    for task in tasks:
+        if not task["summary"]:
+            blank.append(task["guid"])
+            continue
+        guid = task["guid"]
+        h = _task_hash(task)
+        mapped = mapping.get(guid) or {}
+        record_id = mapped.get("record_id")
+        if record_id and record_id not in row_by_id:
+            record_id = None
+        if not record_id and guid in row_by_guid:
+            record_id = row_by_guid[guid]["record_id"]
+
+        if record_id and mapped.get("record_id") == record_id and mapped.get("hash") == h:
+            action = "skip"
+        elif record_id:
+            action = "update"
+        else:
+            action = "create"
+
+        existing_row = row_by_id.get(record_id) if record_id else None
+        fields = _build_bitable_fields_from_task(task, is_create=(action == "create"), existing_row=existing_row)
+        plan.append({
+            "guid": guid,
+            "title": task["summary"],
+            "completed": task["completed"],
+            "action": action,
+            "record_id": record_id,
+            "hash": h,
+            "fields": fields,
+        })
+
+    can_write_bitable = bool(f.get("app_id") and f.get("app_secret"))
+    dry = (not run) or c["dry_run"] or (not can_write_bitable)
+    executed, errors = [], []
+    exec_plan = plan[:limit] if limit and limit > 0 else plan
+    if not dry:
+        for item in exec_plan:
+            if item["action"] == "skip":
+                continue
+            try:
+                if item["action"] == "create":
+                    rid = feishu_bitable_create(item["fields"])
+                else:
+                    rid = item["record_id"]
+                    feishu_bitable_update(rid, item["fields"])
+                mapping[item["guid"]] = {
+                    "record_id": rid,
+                    "hash": item["hash"],
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                executed.append({
+                    "guid": item["guid"],
+                    "record_id": rid,
+                    "action": item["action"],
+                })
+            except Exception as e:
+                errors.append({"guid": item["guid"], "error": str(e)[:200]})
+        _write(TASK_MAP_FILE, mapping)
+
+    return {
+        "stage": "feishu_tasks_to_bitable",
+        "skipped_stage": False,
+        "source_mode": mode,
+        "dry_run": dry,
+        "scanned": len(tasks),
+        "blank_skipped": len(blank),
+        "counts": {a: sum(1 for x in plan if x["action"] == a) for a in ("create", "update", "skip")},
+        "blockers": [b for b, ok in (
+            ("FEISHU_APP_ID/SECRET", can_write_bitable),
+            ("config.dry_run=false", not c["dry_run"]),
+        ) if not ok],
+        "plan": plan,
+        "executed": executed,
+        "errors": errors,
+    }
 
 
 def build_fields(p):
@@ -344,7 +733,7 @@ def sync_once(run=False, limit=0):
     active_ids = set()
     for row in rows:
         rid = row["record_id"]
-        # 有效记录保留在滴答，完成状态另行同步。
+        # 只把处置状态为“有效”的飞书记录保留在滴答；状态“已完成”仍是有效任务。
         if "有效" not in _as_values(row.get(c["fields"]["disposition"])):
             continue
         active_ids.add(rid)
@@ -362,7 +751,7 @@ def sync_once(run=False, limit=0):
             "hash": h,
             "task": build_task(row, (m or {}).get("taskId")),
         })
-    # 飞书记录物理删除或处置为无效时，删除映射的滴答任务。
+    # 已物理删除或处置为无效的飞书记录：删除映射对应的滴答任务。
     for rid, mapped in mapping.items():
         if rid not in active_ids and mapped.get("taskId"):
             plan.append({"record_id": rid, "title": "(deleted or inactive)",
@@ -377,28 +766,17 @@ def sync_once(run=False, limit=0):
             try:
                 if item["action"] == "delete":
                     tid = item["task_id"]
-                    try:
-                        dida_request("DELETE", "/project/%s/task/%s" %
-                                     (c["sync"]["project_id"], tid))
-                    except urllib.error.HTTPError as e:
-                        if e.code != 404:
-                            raise
+                    dida_request("DELETE", "/project/%s/task/%s" % (c["sync"]["project_id"], tid))
                     mapping.pop(item["record_id"], None)
                     executed.append({"record_id": item["record_id"], "taskId": tid,
                                      "action": "delete"})
                     continue
-                task_payload = dict(item["task"])
-                desired_status = task_payload.pop("status", 0)
                 if item["action"] == "create":
-                    res = dida_request("POST", "/task", task_payload)
+                    res = dida_request("POST", "/task", item["task"])
                     tid = res.get("id")
                 else:
                     tid = item["task_id"]
-                    task_payload["status"] = 0
-                    dida_request("POST", "/task/" + tid, task_payload)
-                if desired_status == 2:
-                    dida_request("POST", "/project/%s/task/%s/complete" %
-                                 (c["sync"]["project_id"], tid))
+                    dida_request("POST", "/task/" + tid, item["task"])
                 mapping[item["record_id"]] = {
                     "taskId": tid, "hash": item["hash"],
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),

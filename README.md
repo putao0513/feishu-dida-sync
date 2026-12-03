@@ -1,41 +1,46 @@
 ---
 title: feishu-dida-sync 项目说明
 status: candidate
-updated: 2026-11-26
+updated: 2026-12-03
 source: 本仓库实现与 GitHub Actions 实测
-tags: [架构, 同步, 飞书, 滴答清单, GitHub-Actions]
+tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 ---
 
-# feishu-dida-sync — 飞书多维表格 → 滴答清单 自动同步
+# feishu-dida-sync — 飞书任务 → 飞书多维表格 → 滴答清单 自动同步
 
-> **一句话**：飞书多维表格「待办任务」是唯一事实源，GitHub Actions 每 2 小时自动把有效任务单向同步到滴答清单 🍵CHAGEE 清单作为执行视图。
+> **一句话**：GitHub Actions 每 2 小时自动把飞书原生任务（含历史已完成）同步进飞书多维表格「待办任务」（唯一事实源），再把有效任务单向同步到滴答清单 🍵CHAGEE 作为执行视图。
 
 ## 项目定位
 
 | 维度 | 说明 |
 |------|------|
-| **数据流** | 飞书多维表格（主库）→ 滴答清单（执行视图），**单向同步** |
+| **数据流** | 阶段 1：飞书原生任务 → 飞书多维表格「待办任务」；阶段 2：多维表格 → 滴答清单（执行视图），全链路**单向同步** |
 | **运行方式** | GitHub Actions 定时云端执行（`cron: 0 */2 * * *` UTC） |
 | **仓库地址** | `https://github.com/putao0513/feishu-dida-sync` |
-| **幂等机制** | `state/mapping.json` 存 `record_id ↔ taskId + 字段 hash` |
+| **幂等机制** | `state/task_mapping.json`（飞书任务 GUID ↔ record_id）+ `state/mapping.json`（record_id ↔ 滴答 taskId） |
 
 ## 架构
 
 ```
-飞书多维表格 ──(Feishu Base API)──→ core.py (sync_once) ──(滴答 Open API)──→ 滴答清单 🍵CHAGEE
-                                        ↑
-                                  GitHub Actions
-                                  每 2 小时定时触发
+飞书原生任务 ──(Task v2 API / user token)──→ core.py (阶段 1) ──→ 飞书多维表格「待办任务」
+                                                                         │
+                                                              (Feishu Base API)
+                                                                         ▼
+                                            core.py (阶段 2) ──(滴答 Open API)──→ 滴答清单 🍵CHAGEE
+                                                   ↑
+                                             GitHub Actions
+                                    每 2 小时定时触发 + 自动滚动刷新飞书 user refresh_token
 ```
 
 ### 核心组件
 
 | 文件 | 职责 | 关键点 |
 |------|------|--------|
-| `core.py` | 核心引擎：配置、飞书 API、滴答 API、同步计划、幂等 | 所有非敏感配置已硬编码在 `_BUILTIN` |
-| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N]` | `--run` 真实写入，不加只预览 |
+| `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | 所有非敏感配置已硬编码在 `_BUILTIN` |
+| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --source auto\|api\|cli]` | `--run` 真实写入，不加只预览；默认依次执行阶段 1 + 阶段 2 |
+| `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | `python feishu_oauth.py auth` / `refresh` / `status` |
 | `oauth.py` | 滴答 OAuth2 授权、token 刷新、列清单 | `python oauth.py auth` / `status` |
-| `.github/workflows/sync.yml` | GitHub Actions 工作流 | 每 2 小时 cron + 手动触发 |
+| `.github/workflows/sync.yml` | GitHub Actions 工作流 | 每 2 小时 cron + 手动触发 + 自动回写 `FEISHU_USER_REFRESH_TOKEN` Secret |
 
 ### 已废弃（仓库中仍保留，不再使用）
 
@@ -47,19 +52,28 @@ tags: [架构, 同步, 飞书, 滴答清单, GitHub-Actions]
 
 ## 数据流详情
 
-### 飞书 → 滴答同步逻辑
+### 阶段 1：飞书原生任务 → 飞书多维表格「待办任务」
+
+1. **拉取范围**：使用 `user_access_token` 优先调用 `/task/v2/task_v2/list_related_task`（失败时回退 `/task/v2/tasks?type=my_tasks`），拉取与我相关的全部任务（我创建 / 我负责 / 我关注），**不跳过历史已完成任务**，便于完整统计。本地未配用户令牌时可自动回退 `lark-cli task +get-related-tasks --as user`。
+2. **去重与幂等**：`state/task_mapping.json` 记录 `task_guid ↔ record_id + hash`；同时兜底扫描多维表格「超链接」中的 `guid=...` 防止重复创建。
+3. **字段映射与人工保护**：
+   - `summary` → `任务名称`；`description` → `任务描述`；`due.timestamp` → `截止日期`；`url` → `超链接`
+   - `status` → `状态`：飞书完成同步写 `已完成`；飞书未完成时，若多维表格已手动改为 `进行中` 则保留 `进行中` 不覆写
+   - `处置状态`（默认 `有效`）、`优先级`（默认 `中优先级`）**仅新建时写入**，更新时不覆盖人工存档/回收站或优先级调整
+4. **未配置容错**：若未配置 `FEISHU_USER_REFRESH_TOKEN` 且无本机 `lark-cli`，阶段 1 优雅跳过，不影响阶段 2。
+
+### 阶段 2：飞书多维表格 → 滴答同步逻辑
 
 1. **读取飞书记录**：调用飞书 Base API `records/search`，按筛选条件获取
-   - 读取全部记录后处理：有效记录（含已完成）同步；无效或已删除的映射任务删除。
+   - 读取全部记录后在本地处理：有效记录（含已完成）同步到滴答；无效记录不保留滴答任务；未再返回的已映射记录按删除处理。
 2. **构建同步计划**（幂等）：
    - `hash(record_id + 字段值)` 与 `state/mapping.json` 比对
    - hash 变 → `update`；未变 → `skip`；无映射 → `create`
    - **空标题记录直接跳过**，返回 `blank_skipped`
 3. **执行同步**：
    - 创建：`POST /task`
-   - 更新：`POST /task/{taskId}`（body 必须带 `id`）；恢复待办写入 `status=0`
-   - 完成：`POST /project/{projectId}/task/{taskId}/complete`
-   - 清理：源记录被删除或无效时，调用 `DELETE /project/{projectId}/task/{taskId}`
+   - 更新：`POST /task/{taskId}`（body 必须带 `id`），状态 `0=未完成`、`2=已完成`
+   - 清理：飞书记录被删除或处置为无效时，调用 `DELETE /project/{projectId}/task/{taskId}`
 4. **保存映射**：`state/mapping.json` 自动 commit + push 回仓库
 
 ### 字段映射（飞书 → 滴答）
@@ -71,20 +85,22 @@ tags: [架构, 同步, 飞书, 滴答清单, GitHub-Actions]
 | 超链接 | content 中 | 附加到描述 |
 | 截止日期 | dueDate | `normalize_due()` 去毫秒，转 UTC |
 | 优先级 | priority | 高=5, 中=3, 低=1 |
-| 状态 | 滴答任务状态 | 待办=0，已完成调用完成端点 |
+| 状态 | status | 待办=0，已完成=2 |
 | 处置状态 | 同步范围控制 | 有效记录同步；无效或源记录已删除时删除滴答任务 |
 | 业务方 | （仅用于筛选） | 不写入滴答 |
 
 ## 配置
 
-### GitHub Secrets（7 个，必须配置）
+### GitHub Secrets（9 个：原有 7 个 + 飞书任务云端永动新增 2 个）
 
 在 [仓库 Settings → Secrets → Actions](https://github.com/putao0513/feishu-dida-sync/settings/secrets/actions) 配置：
 
 | Secret 名称 | 用途 | 获取方式 |
 |------------|------|---------|
-| `FEISHU_APP_ID` | 飞书应用 ID | [open.feishu.cn](https://open.feishu.cn/app) 创建企业自建应用 |
+| `FEISHU_APP_ID` | 飞书应用 ID | [open.feishu.cn](https://open.feishu.cn/app) 企业自建应用（需开通 `bitable:app` 与用户权限 `task:task:read`） |
 | `FEISHU_APP_SECRET` | 飞书应用密钥 | 同上 |
+| `FEISHU_USER_REFRESH_TOKEN` | 飞书用户态刷新令牌（阶段 1 必需） | 本地运行 `python feishu_oauth.py auth` 后从 `config.json` 复制；后续由 Actions 自动滚动更新 |
+| `GH_SECRET_PAT` | 具备本仓库 Secrets 写权限的 GitHub PAT | GitHub Settings → Personal access tokens（Fine-grained，仅授本仓 `Secrets: Read and write`），用于 Actions 自动回写 `FEISHU_USER_REFRESH_TOKEN` |
 | `DIDA_CLIENT_ID` | 滴答应用 Client ID | [developer.dida365.com](https://developer.dida365.com/manage) |
 | `DIDA_CLIENT_SECRET` | 滴答应用 Client Secret | 同上 |
 | `DIDA_TOKEN` | 滴答 Access Token | 运行 `python oauth.py auth` 获取 |
@@ -99,21 +115,24 @@ tags: [架构, 同步, 飞书, 滴答清单, GitHub-Actions]
 
 ```bash
 # 1. 语法检查
-python -m py_compile core.py sync.py oauth.py
+python -m py_compile core.py sync.py oauth.py feishu_oauth.py
 
-# 2. 预览同步计划（不写入）
+# 2. 预演阶段 1（仅生成多维表格写入计划，不写入线上）
+python sync.py --tasks-only
+
+# 3. 预览双阶段同步计划（不写入）
 python sync.py
 
-# 3. 执行同步（真实写入滴答）
+# 4. 执行同步（真实写入滴答）
 python sync.py --run
 
-# 4. 查看滴答凭据状态
+# 5. 查看滴答凭据状态
 python oauth.py status
 
-# 5. 重新授权滴答（token 过期时）
+# 6. 重新授权滴答（token 过期时）
 python oauth.py auth
 
-# 6. 查看滴答清单列表
+# 7. 查看滴答清单列表
 python oauth.py projects
 ```
 
@@ -152,8 +171,8 @@ python oauth.py projects
 ### 幂等同步
 - `state/mapping.json` 由 GitHub Actions 自动 commit 回仓库（`[skip ci]` 防循环）
 - hash 算法：`md5(title + content + due + priority + status + disposition)`
-- 飞书“已完成”通过滴答完成端点同步；恢复待办时写入 `status=0`
-- 飞书记录被物理删除或处置状态改为无效时，删除其映射的滴答任务；清理基于完整分页读取
+- 飞书“已完成”状态同步为滴答 `status=2`；恢复待办同步为 `status=0`
+- 飞书记录被物理删除或处置状态改为无效时，删除其映射的滴答任务；需确保飞书完整分页读取成功后才执行清理
 
 ## 验证状态
 
@@ -166,4 +185,6 @@ python oauth.py projects
 | 滴答 API 创建/更新任务 | ✅ verified | 12 条全部 update 成功 |
 | mapping.json 自动提交 | ✅ verified | `[skip ci]` commit 已推送 |
 | OAuth 授权流程 | ✅ verified | 真实授权页跑通（localhost redirect） |
-| 定时 cron 触发 | ⏳ 待验证 | 首次定时运行将在下一个整点 |
+| 飞书原生任务 → 多维表格预演 | ✅ verified | 2026-12-03 本地 `python sync.py --tasks-only` 实测拉取 3 条任务（含历史已完成），生成 3 条 create 计划 |
+| 飞书原生任务云端定时同步 + Secret 自动轮换 | ⏳ candidate | 已实现 `feishu_oauth.py` + `sync.yml` 轮换步骤，待配置 2 个新增 Secret 后 Actions 实测 |
+| 定时 cron 触发 | ✅ verified | 2026-11-29 ~ 2026-12-02 多次 schedule run 全部 success |

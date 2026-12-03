@@ -1,7 +1,7 @@
 ---
 title: feishu-dida-sync 知识索引
 status: candidate
-updated: 2026-11-26
+updated: 2026-12-03
 source: 本仓库实现与 GitHub Actions 实测记录
 tags: [索引, 知识图谱, 跨agent共享]
 ---
@@ -21,7 +21,8 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 改飞书 API 调用 | `core.py` → `_feishu_token()` / `_feishu_api()` / `_normalize_field()` |
 | 改滴答 API 调用 | `core.py` → `dida_request()` / `build_task()` |
 | 改 GitHub Actions 工作流 | `.github/workflows/sync.yml` |
-| 授权、换 token、列清单 | `oauth.py` |
+| 飞书用户 OAuth 授权与 refresh_token 刷新 | `feishu_oauth.py` |
+| 授权、换 token、列清单（滴答） | `oauth.py` |
 | 部署指南（历史） | `DEPLOY.md`（部分已过时，架构已转 GitHub Actions） |
 | 查历史排障结论 | 下方「关键结论索引」、工作区 `.workbuddy/memory/*.md` |
 
@@ -31,12 +32,13 @@ tags: [索引, 知识图谱, 跨agent共享]
 |---|---|---|---|
 | `AGENTS.md` | 跨 agent 三同步铁律与验证清单 | verified | 用户 2026-11-18 要求并落地 |
 | `CLAUDE.md` | Claude Code 入口，指向 AGENTS.md | verified | 新建 |
-| `README.md` | 项目说明：架构/配置/排障/验证 | candidate | 2026-11-26 增补状态同步与源记录清理，待实测 |
-| `KNOWLEDGE-MAP.md` | 本索引 | candidate | 2026-11-26 更新 |
-| `core.py` | 核心引擎：飞书 API、滴答 API、同步计划、幂等 | candidate | 2026-11-26 完成状态与删除清理逻辑待实测 |
-| `sync.py` | CLI 入口：`--run --json --limit` | verified | `python sync.py --run` 实测 |
+| `README.md` | 项目说明：双阶段架构/配置/排障/验证 | candidate | 2026-12-03 增补飞书原生任务→多维表格与自动轮换 Secret，待云端实测 |
+| `KNOWLEDGE-MAP.md` | 本索引 | candidate | 2026-12-03 更新 |
+| `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | candidate | 2026-12-03 本地预演 3 条通过；云端写入待配 Secret 实测 |
+| `sync.py` | CLI 入口：`--run --json --limit --tasks-only --dida-only --source` | verified | 2026-12-03 本地两阶段预演实测 |
+| `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | candidate | 2026-12-03 新增，语法与 status 校验通过，待真实授权页实测 |
 | `oauth.py` | 滴答 OAuth2 授权、刷新、列清单 | verified | 真实授权页跑通（localhost redirect） |
-| `.github/workflows/sync.yml` | GitHub Actions 工作流 | verified | 手动触发 + 自动 commit 实测 |
+| `.github/workflows/sync.yml` | GitHub Actions 工作流（双阶段同步 + 自动轮换飞书 refresh_token） | candidate | 2026-12-03 新增轮换步骤，待云端实测 |
 | `config.example.json` | 入库模板（空凭据） | verified | 保留参考 |
 | `config.json` | 本地开发配置 | verified | 不入库，生产全靠 Secrets |
 | `server.py` | **已废弃**：本地 HTTP 服务 | outdated | 被 GitHub Actions 取代 |
@@ -67,7 +69,10 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 11-19 | 滴答 OAuth `invalid_client`（ticktick.com） | 应用注册在 dida365.com，端点必须用 `dida365.com` | 真实授权页 | verified |
 | 11-19 | `Permission denied to github-actions[bot]` | workflow 加 `permissions: contents: write` | Actions 日志 | verified |
 | 11-19 | GitHub Actions 首次同步 | 12 条飞书记录 → 12 条滴答更新，0 错误，mapping 自动 commit | Actions 日志 | verified |
-| 11-26 | 完成状态与源记录删除 | 有效项状态映射到滴答；无效或源记录缺失时删除映射任务 | 代码实现；需 Actions 实测 | candidate |
+| 11-26 | 完成状态与源记录删除 | 读取全部飞书记录；有效项状态映射为滴答 `status=0/2`；无效或源记录缺失时删除映射任务 | 代码实现；需 Actions 实测 | candidate |
+| 12-03 | 飞书原生任务读取接口与用户态鉴权 | `lark-cli task +get-related-tasks --dry-run` 底层为 `/task/v2/task_v2/list_related_task`（覆盖创建/负责/关注，含历史已完成）；读取个人任务必须用 `user_access_token`，云端靠 `FEISHU_USER_REFRESH_TOKEN` + `GH_SECRET_PAT` 每次运行滚动回写 Secret 实现永动 | `lark-cli` 实测拉取 3 条 + 本地两阶段 DRY-RUN 通过 | verified |
+
+| 12-03 | 阶段 1 本地只读预演 | `python sync.py --tasks-only` 拉取 3 条（含 1 条历史已完成），生成 3 条 create 计划且 `executed: 0`；云端 Secret 轮换与真实写入仍为 candidate | 本地 DRY-RUN 输出 | verified |
 
 ## 变更记录（append-only）
 
@@ -77,4 +82,6 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 11-18 | `d87b826` | 更新补 `id`、空标题过滤、CORS 白名单、超时 60s、控制台文案 | 补建 `README.md` | 补建本文件 |
 | 11-18 | 一次 | 新增 `AGENTS.md`、`CLAUDE.md` 落地三同步铁律 | `README.md` 同步 | 本文件同步 |
 | 11-19 | 多次 | **架构迁移**：lark-cli→飞书 HTTP API、本地服务→GitHub Actions、OAuth 403/invalid_client 修复、token strip | **全面重写** | **本次更新** |
-| 2026-11-26 | 本次 | 完成状态同步；删除飞书中已删除或无效记录对应的滴答任务 | `core.py`、`README.md` | 本次更新 |
+| 2026-11-26 | 本次 | 增加完成状态同步；删除飞书中已删除或无效记录对应的滴答任务 | `core.py`、`README.md` | 本次更新 |
+| 2026-12-03 | 本次 | 新增阶段 1「飞书原生任务（含历史已完成）→ 多维表格」同步、`feishu_oauth.py` 与 Actions 自动滚动更新 `FEISHU_USER_REFRESH_TOKEN` | `core.py`、`sync.py`、`feishu_oauth.py`、`sync.yml`、`README.md` | 本次更新 |
+| 2026-12-03 | 本次 | README 补充双阶段本地命令与验证边界；索引追加 DRY-RUN 证据 | README.md | 本次更新 |
