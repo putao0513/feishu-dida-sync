@@ -58,6 +58,9 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 2. **去重与幂等**：`state/task_mapping.json` 记录 `task_guid ↔ record_id + hash`；同时兜底扫描多维表格「超链接」中的 `guid=...` 防止重复创建。
 3. **字段映射与人工保护**：
    - `summary` → `任务名称`；`description` → `任务描述`；`due.timestamp` → `截止日期`；`url` → `超链接`
+   - `source`：`2` → `飞书消息转任务`；`6` → `飞书文档任务`；其它值 → `飞书任务`
+   - `created_at`、`completed_at`：兼容毫秒时间戳、`YYYY-MM-DD HH:MM:SS` 与 ISO8601，转换为毫秒写入 `任务创建时间`、`完成时间`；未完成任务不写完成时间
+   - 评论使用用户态 `task:comment:read` 权限读取，按创建时间正序写入 `进度更新`；评论接口失败按空评论处理；无评论时不写该字段，保护手工进度
    - `status` → `状态`：飞书完成同步写 `已完成`；飞书未完成时，若多维表格已手动改为 `进行中` 则保留 `进行中` 不覆写
    - `处置状态`（默认 `有效`）、`优先级`（默认 `中优先级`）**仅新建时写入**，更新时不覆盖人工存档/回收站或优先级调整
 4. **未配置容错**：若未配置 `FEISHU_USER_REFRESH_TOKEN` 且无本机 `lark-cli`，阶段 1 优雅跳过，不影响阶段 2。
@@ -67,7 +70,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 1. **读取飞书记录**：调用飞书 Base API `records/search`，按筛选条件获取
    - 读取全部记录后在本地处理：有效记录（含已完成）同步到滴答；无效记录不保留滴答任务；未再返回的已映射记录按删除处理。
 2. **构建同步计划**（幂等）：
-   - `hash(record_id + 字段值)` 与 `state/mapping.json` 比对
+   - `hash(record_id + 字段值 + 来源 + 飞书直达链接)` 与 `state/mapping.json` 比对
    - hash 变 → `update`；未变 → `skip`；无映射 → `create`
    - **空标题记录直接跳过**，返回 `blank_skipped`
 3. **执行同步**：
@@ -80,10 +83,11 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 | 飞书字段 | 滴答字段 | 说明 |
 |----------|----------|------|
-| 任务名称 | title | 必填，空则跳过 |
-| 任务描述 | content | 尾部追加 `[feishu] <url> record_id=xxx` |
-| 超链接 | content 中 | 附加到描述 |
+| 任务名称 | title | 必填，空则跳过；飞书来源任务增加 `[飞书任务] ` 前缀 |
+| 任务描述 | content | 保留原描述并附加链接信息 |
+| 超链接 | content 中 | 附加 `飞书任务：<url>` 与 `[feishu] <base_url>...` 记录引用 |
 | 截止日期 | dueDate | `normalize_due()` 去毫秒，转 UTC |
+| 任务创建时间、完成时间、进度更新 | 不同步 | 统计与评论留在多维表格，避免滴答正文冗杂 |
 | 优先级 | priority | 高=5, 中=3, 低=1 |
 | 状态 | status | 待办=0，已完成=2 |
 | 处置状态 | 同步范围控制 | 有效记录同步；无效或源记录已删除时删除滴答任务 |
@@ -186,5 +190,7 @@ python oauth.py projects
 | mapping.json 自动提交 | ✅ verified | `[skip ci]` commit 已推送 |
 | OAuth 授权流程 | ✅ verified | 真实授权页跑通（localhost redirect） |
 | 飞书原生任务 → 多维表格预演 | ✅ verified | 2026-12-03 本地 `python sync.py --tasks-only` 实测拉取 3 条任务（含历史已完成），生成 3 条 create 计划 |
+| 来源、创建/完成时间与评论字段同步 | ⏳ candidate | 新增字段与解析/评论处理已实现；待本地授权后 DRY-RUN 核对 |
+| 滴答飞书来源前缀与直达链接 | ⏳ candidate | 新增来源及 `_url_link` 哈希与正文映射；待下一次预演验证 |
 | 飞书原生任务云端定时同步 + Secret 自动轮换 | ⏳ candidate | 已实现 `feishu_oauth.py` + `sync.yml` 轮换步骤，待配置 2 个新增 Secret 后 Actions 实测 |
 | 定时 cron 触发 | ✅ verified | 2026-11-29 ~ 2026-12-02 多次 schedule run 全部 success |

@@ -32,11 +32,11 @@ tags: [索引, 知识图谱, 跨agent共享]
 |---|---|---|---|
 | `AGENTS.md` | 跨 agent 三同步铁律与验证清单 | verified | 用户 2026-11-18 要求并落地 |
 | `CLAUDE.md` | Claude Code 入口，指向 AGENTS.md | verified | 新建 |
-| `README.md` | 项目说明：双阶段架构/配置/排障/验证 | candidate | 2026-12-03 增补飞书原生任务→多维表格与自动轮换 Secret，待云端实测 |
+| `README.md` | ??????????/??/??/?? | candidate | 2026-12-03 ?????????????????/?????????? |
 | `KNOWLEDGE-MAP.md` | 本索引 | candidate | 2026-12-03 更新 |
-| `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | candidate | 2026-12-03 本地预演 3 条通过；云端写入待配 Secret 实测 |
+| `core.py` | ????????????/??????????????? API ??? | candidate | 2026-12-03 ???????/?????????????????????? |
 | `sync.py` | CLI 入口：`--run --json --limit --tasks-only --dida-only --source` | verified | 2026-12-03 本地两阶段预演实测 |
-| `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | candidate | 2026-12-03 新增，语法与 status 校验通过，待真实授权页实测 |
+| `feishu_oauth.py` | ???? OAuth2 ??? refresh_token ???? | candidate | 2026-12-03 ???????? task:comment:read scope |
 | `oauth.py` | 滴答 OAuth2 授权、刷新、列清单 | verified | 真实授权页跑通（localhost redirect） |
 | `.github/workflows/sync.yml` | GitHub Actions 工作流（双阶段同步 + 自动轮换飞书 refresh_token） | candidate | 2026-12-03 新增轮换步骤，待云端实测 |
 | `config.example.json` | 入库模板（空凭据） | verified | 保留参考 |
@@ -85,3 +85,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-11-26 | 本次 | 增加完成状态同步；删除飞书中已删除或无效记录对应的滴答任务 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-03 | 本次 | 新增阶段 1「飞书原生任务（含历史已完成）→ 多维表格」同步、`feishu_oauth.py` 与 Actions 自动滚动更新 `FEISHU_USER_REFRESH_TOKEN` | `core.py`、`sync.py`、`feishu_oauth.py`、`sync.yml`、`README.md` | 本次更新 |
 | 2026-12-03 | 本次 | README 补充双阶段本地命令与验证边界；索引追加 DRY-RUN 证据 | README.md | 本次更新 |
+| 2026-12-03 | ?? | ????????/???????????????????????????? | `core.py`?`feishu_oauth.py`?`README.md` | ???? |

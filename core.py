@@ -33,6 +33,10 @@ _BUILTIN = {
         "disposition": "处置状态",
         "priority": "优先级",
         "business": "业务方",
+        "source": "来源",
+        "created_at": "任务创建时间",
+        "completed_at": "完成时间",
+        "progress": "进度更新",
     },
     "capture": {
         "default_status": "待办",
@@ -50,7 +54,7 @@ _BUILTIN = {
         "user_access_token": "",
         "user_refresh_token": "",
         "user_redirect_uri": "http://localhost:38001/callback",
-        "task_scope": "task:task:read offline_access",
+        "task_scope": "task:task:read task:comment:read offline_access",
         "refresh_token_out": "",
     },
     "dida": {
@@ -338,6 +342,42 @@ def _parse_task_due_ms(task):
     return None
 
 
+def _parse_task_time_ms(value):
+    """Parse Feishu task timestamps represented as milliseconds or date strings."""
+    import datetime
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) or str(value).strip().isdigit():
+        try:
+            return int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _source_label(value):
+    if isinstance(value, dict):
+        value = value.get("source") or value.get("type") or value.get("value")
+    try:
+        source = int(value)
+    except (TypeError, ValueError):
+        source = None
+    if source == 2:
+        return "飞书消息转任务"
+    if source == 6:
+        return "飞书文档任务"
+    return "飞书任务"
+
+
 def _normalize_feishu_task(task):
     guid = (task.get("guid") or task.get("task_guid") or "").strip()
     summary = (task.get("summary") or "").strip()
@@ -352,6 +392,8 @@ def _normalize_feishu_task(task):
         or (task.get("completed_at") and str(task.get("completed_at")).strip() not in ("", "0"))
     )
     due_ms = _parse_task_due_ms(task)
+    created_ms = _parse_task_time_ms(task.get("created_at"))
+    completed_ms = _parse_task_time_ms(task.get("completed_at"))
     return {
         "guid": guid,
         "summary": summary,
@@ -359,6 +401,10 @@ def _normalize_feishu_task(task):
         "url": url,
         "due_ms": due_ms,
         "completed": completed,
+        "source_label": _source_label(task.get("source")),
+        "created_ms": created_ms,
+        "completed_ms": completed_ms,
+        "comments_text": "",
     }
 
 
@@ -406,6 +452,73 @@ def _feishu_list_tasks_cli():
     return [_normalize_feishu_task(t) for t in items if (t.get("guid") or t.get("task_guid"))], "lark-cli"
 
 
+def _format_task_comments(comments):
+    import datetime
+    normalized = []
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        content = comment.get("content") or comment.get("text") or ""
+        if isinstance(content, dict):
+            content = content.get("text") or ""
+        content = str(content).strip()
+        if not content:
+            continue
+        created_ms = _parse_task_time_ms(comment.get("created_at") or comment.get("create_time"))
+        normalized.append((created_ms if created_ms is not None else 0, content))
+    normalized.sort(key=lambda x: x[0])
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    lines = []
+    for created_ms, content in normalized:
+        stamp = datetime.datetime.fromtimestamp(created_ms / 1000, tz).strftime("%Y-%m-%d %H:%M") if created_ms else "未知时间"
+        lines.append("[%s] %s" % (stamp, content))
+    return "\n".join(lines)
+
+
+def _feishu_task_comments_api(guid):
+    import urllib.parse
+    comments, page_token = [], ""
+    resource_id = urllib.parse.quote(str(guid), safe="")
+    while True:
+        path = "/task/v2/comments?resource_type=task&resource_id=%s&page_size=50" % resource_id
+        if page_token:
+            path += "&page_token=" + urllib.parse.quote(page_token, safe="")
+        data = _feishu_api("GET", path, token=_feishu_user_token())
+        comments.extend(data.get("items") or [])
+        if not data.get("has_more") or not data.get("page_token"):
+            return comments
+        page_token = data["page_token"]
+
+
+def _feishu_task_comments_cli(guid):
+    exe = shutil.which("lark-cli")
+    if not exe:
+        raise RuntimeError("lark-cli not found in PATH")
+    cmd = [exe, "task", "comments", "list", "--resource-type", "task",
+           "--resource-id", str(guid), "--as", "user", "--page-all", "--json"]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("lark-cli task comments rc=%s" % r.returncode)
+    payload = json.loads(r.stdout)
+    if payload.get("ok") is False:
+        raise RuntimeError("lark-cli task comments failed")
+    data = payload.get("data") or {}
+    return data.get("items") or payload.get("items") or []
+
+
+def _load_task_comments(guid, source_mode):
+    try:
+        if source_mode == "lark-cli":
+            comments = _feishu_task_comments_cli(guid)
+        else:
+            comments = _feishu_task_comments_api(guid)
+        return _format_task_comments(comments)
+    except Exception:
+        # 评论权限/接口异常不得阻断主任务同步，也不得覆盖人工进度字段。
+        return ""
+
+
 def feishu_list_tasks(source="auto"):
     f = cfg().get("feishu") or {}
     has_api_creds = bool(f.get("user_access_token") or (f.get("user_refresh_token") and f.get("app_id") and f.get("app_secret")))
@@ -427,6 +540,10 @@ def _task_hash(task):
         task["url"],
         task["due_ms"],
         task["completed"],
+        task.get("source_label"),
+        task.get("created_ms"),
+        task.get("completed_ms"),
+        task.get("comments_text"),
     ], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
@@ -457,11 +574,18 @@ def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
         f["title"]: task["summary"],
         f["content"]: task["description"],
         f["status"]: target_status,
+        f["source"]: task["source_label"],
     }
     if task["url"]:
         fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
     if task["due_ms"] is not None:
         fields[f["due"]] = task["due_ms"]
+    if task.get("created_ms") is not None:
+        fields[f["created_at"]] = task["created_ms"]
+    if task["completed"] and task.get("completed_ms") is not None:
+        fields[f["completed_at"]] = task["completed_ms"]
+    if task.get("comments_text"):
+        fields[f["progress"]] = task["comments_text"]
     if is_create:
         fields[f["disposition"]] = d["default_disposition"]
         fields[f["priority"]] = d["default_priority"]
@@ -508,6 +632,9 @@ def sync_feishu_tasks_to_bitable(run=False, limit=0, source="auto"):
             "executed": [],
             "errors": [],
         }
+
+    for task in tasks:
+        task["comments_text"] = _load_task_comments(task["guid"], mode)
 
     rows = feishu_list()
     row_by_id = {r["record_id"]: r for r in rows}
@@ -648,8 +775,8 @@ def capture(p):
 def _hash(row):
     c = cfg()
     f = c["fields"]
-    keys = (f["title"], f["content"], f["due"], f["priority"], f["status"], f["disposition"])
-    raw = json.dumps([row.get(k) for k in keys], ensure_ascii=False, sort_keys=True)
+    keys = (f["title"], f["content"], f["due"], f["priority"], f["status"], f["disposition"], f["source"])
+    raw = json.dumps([*[row.get(k) for k in keys], row.get("_url_link")], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -672,9 +799,17 @@ def build_task(row, task_id=None):
     c = cfg()
     f, s = c["fields"], c["sync"]
     title = (row.get(f["title"]) or "").strip() or "(untitled)"
+    source_values = _as_values(row.get(f["source"]))
+    if any(str(value).startswith("飞书") for value in source_values) and not title.startswith("[飞书任务]"):
+        title = "[飞书任务] " + title
     desc = row.get(f["content"]) or ""
     ref = "[feishu] %s?table=%s  record_id=%s" % (c["base_url"], c["table_id"], row["record_id"])
-    desc = (desc + "\n\n" + ref) if desc else ref
+    direct_url = row.get("_url_link") or ""
+    pieces = [desc] if desc else []
+    if direct_url:
+        pieces.append("飞书任务：%s" % direct_url)
+    pieces.append(ref)
+    desc = "\n\n".join(pieces)
     pri = row.get(f["priority"]) or []
     if isinstance(pri, str):
         pri = [pri]

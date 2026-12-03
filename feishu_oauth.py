@@ -25,7 +25,7 @@ CFG = ROOT / "config.json"
 AUTHORIZE_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authorize"
 TOKEN_URL = "https://open.feishu.cn/open-apis/authen/v2/oauth/token"
 DEFAULT_REDIRECT_URI = "http://localhost:38001/callback"
-DEFAULT_SCOPE = "task:task:read offline_access"
+DEFAULT_SCOPE = "task:task:read task:comment:read offline_access"
 TIMEOUT = 600
 
 
@@ -122,6 +122,8 @@ def cmd_auth():
     f = cfg.setdefault("feishu", {})
     redirect_uri = (f.get("user_redirect_uri") or DEFAULT_REDIRECT_URI).strip()
     scope = (f.get("task_scope") or DEFAULT_SCOPE).strip()
+    if "task:comment:read" not in scope.split():
+        scope = (scope + " task:comment:read").strip()
     if not (app_id and app_secret):
         print("缺少飞书应用凭据：请设置环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET，或写入 config.json 的 feishu 段。")
         return 1
