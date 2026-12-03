@@ -1,6 +1,8 @@
 # 运行时状态：幂等映射、去重指纹、临时 NDJSON / payload。禁止入库，git pull 不得覆盖。
 state/*
 !state/.gitkeep
+!state/mapping.json
+!state/task_mapping.json
 
 # 本地实际配置：含飞书 app_token、滴答 token 等凭据。禁止入库。
 # 仓库只保留 config.example.json 模板，clone 后由 core.cfg() 自动生成 config.json。
