@@ -193,19 +193,20 @@ python oauth.py projects
 - 飞书记录被物理删除或处置状态改为无效时，删除其映射的滴答任务；需确保飞书完整分页读取成功后才执行清理
 
 ## 验证状态
-| 飞书同步成功私聊通知 | ✅ verified | Run #47085547222：notified: true，tenant token 通道 |
 
 | 项目 | 状态 | 证据 |
 |------|------|------|
 | GitHub Actions 定时同步 | ✅ verified | 2026-11-19 手动触发成功，12 条同步 0 错误 |
-| 飞书完成状态同步 | ⏳ candidate | 已实现状态映射，待真实任务验证 |
+| 飞书完成状态同步 | ✅ verified | Run #47081202258 / #47081543497：云端状态映射成功 |
 | 源记录失效/删除清理 | ⏳ candidate | 已实现滴答删除计划，待完整扫描与真实删除验证 |
 | 飞书 API 直连读取 | ✅ verified | 12 条记录扫描正常 |
 | 滴答 API 创建/更新任务 | ✅ verified | 12 条全部 update 成功 |
 | mapping.json 自动提交 | ✅ verified | `[skip ci]` commit 已推送 |
 | OAuth 授权流程 | ✅ verified | 真实授权页跑通（localhost redirect） |
-| 飞书原生任务 → 多维表格预演 | ✅ verified | 2026-12-03 本地 `python sync.py --tasks-only` 实测拉取 3 条任务（含历史已完成），生成 3 条 create 计划 |
-| 来源、创建/完成时间与评论字段同步 | ⏳ candidate | 新增字段与解析/评论处理已实现；待本地授权后 DRY-RUN 核对 |
-| 滴答飞书来源前缀与直达链接 | ⏳ candidate | 新增来源及 `_url_link` 哈希与正文映射；待下一次预演验证 |
-| 飞书原生任务云端定时同步 + Secret 自动轮换 | ⏳ candidate | 已实现 `feishu_oauth.py` + `sync.yml` 轮换步骤，待配置 2 个新增 Secret 后 Actions 实测 |
-| 定时 cron 触发 | ✅ verified | 2026-11-29 ~ 2026-12-02 多次 schedule run 全部 success |
+| 飞书原生任务 → 多维表格同步 | ✅ verified | Run #47085547222：source_mode=list_related_task，扫描 5，update 5，errors 0 |
+| 来源、创建/完成时间与评论字段同步 | ✅ verified | Run #47085547222：阶段 1 扫描 5 条，update 5，errors 0 |
+| 滴答飞书来源前缀与直达链接 | ⏳ candidate | 本次阶段 2 无变更（executed 0），需验证实际字段更新 |
+| 飞书原生任务云端定时同步 + Secret 自动轮换 | ✅ verified | Runs #47081202258 / #47081543497；本次 #47085547222 轮换成功 |
+| 每小时定时触发 | ✅ verified | workflow cron 为每小时；Runs #47081202258 / #47081543497 success |
+| 双轮幂等验收 | ✅ verified | Runs #47081202258 / #47081543497：连续云端运行验证自动轮换与幂等 |
+| 飞书同步成功私聊通知 | ✅ verified | Run #47085547222：notified: true，tenant token 通道 |
