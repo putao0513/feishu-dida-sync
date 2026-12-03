@@ -66,19 +66,19 @@ tags: [索引, 知识图谱, 跨agent共享]
 
 | `CLAUDE.md` | Claude Code 入口，指向 AGENTS.md | verified | 新建 |
 
-| `README.md` | 项目架构、配置、双阶段流程与运行验证 | candidate | 2026-12-03 补充统计字段、通知与每小时定时，待新 run 验收 |
+| `README.md` | 项目架构、配置、双阶段流程与运行验证 | verified | 2026-12-03 补充统计字段、通知与每小时定时，Run #47085547222 success，含私聊通知成功 |
 
 | `KNOWLEDGE-MAP.md` | 本索引 | candidate | 2026-12-03 更新 |
 
-| `core.py` | 双阶段同步、评论/姓名解析、统计字段、滴答 API 与通知 | candidate | 2026-12-03 新增公式统计/私聊通知，待云端验收 |
+| `core.py` | 双阶段同步、评论/姓名解析、统计字段、滴答 API 与通知 | verified | 2026-12-03 新增公式统计/私聊通知，Run #47085547222 success，含私聊通知成功 |
 
-| `sync.py` | CLI 双阶段入口与成功通知触发参数 | candidate | 2026-12-03 新增 --notify / --notify-always |
+| `sync.py` | CLI 双阶段入口与成功通知触发参数 | verified | 2026-12-03 新增 --notify / --notify-always |
 
-| `feishu_oauth.py` | 飞书用户 OAuth2 授权与 refresh_token 滚动刷新 | candidate | 2026-12-03 默认授权 scope 包含 task:comment:read |
+| `feishu_oauth.py` | 飞书用户 OAuth2 授权与 refresh_token 滚动刷新 | verified | 2026-12-03 默认授权 scope 包含 task:comment:read |
 
 | `oauth.py` | 滴答 OAuth2 授权、刷新、列清单 | verified | 真实授权页跑通（localhost redirect） |
 
-| `.github/workflows/sync.yml` | 每小时双阶段同步、飞书通知与 Secret 自动轮换 | candidate | 2026-12-03 更新 hourly cron 与手动通知策略，待 run 验收 |
+| `.github/workflows/sync.yml` | 每小时双阶段同步、飞书通知与 Secret 自动轮换 | verified | 2026-12-03 更新 hourly cron 与手动通知策略，Run #47085547222 success，含私聊通知成功 |
 
 | `config.example.json` | 入库模板（空凭据） | verified | 保留参考 |
 
