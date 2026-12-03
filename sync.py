@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sys
 
 import core
@@ -41,6 +42,9 @@ def main():
     ap.add_argument("--dida-only", action="store_true", help="only run stage 2: bitable -> dida365")
     ap.add_argument("--source", choices=["auto", "api", "cli"], default="auto",
                     help="stage 1 feishu task source (default: auto)")
+    notify_group = ap.add_mutually_exclusive_group()
+    notify_group.add_argument("--notify", action="store_true", help="notify Feishu on changes when both stages succeed")
+    notify_group.add_argument("--notify-always", action="store_true", help="notify Feishu after a clean sync even when nothing changed")
     args = ap.parse_args()
 
     out = {}
@@ -50,6 +54,10 @@ def main():
         )
     if not args.tasks_only:
         out["bitable_to_dida"] = core.sync_once(run=args.run, limit=args.limit)
+    if args.notify or args.notify_always:
+        out["notification"] = core.notify_feishu_success(
+            out, run_url=os.getenv("GITHUB_RUN_URL", ""), force=args.notify_always
+        )
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -58,6 +66,8 @@ def main():
         _print_stage("Stage 1: Feishu Tasks -> Bitable", out["tasks_to_bitable"], args.limit)
     if "bitable_to_dida" in out:
         _print_stage("Stage 2: Bitable -> Dida365", out["bitable_to_dida"], args.limit)
+    if "notification" in out:
+        print("notification:", json.dumps(out["notification"], ensure_ascii=False))
     return 0
 
 

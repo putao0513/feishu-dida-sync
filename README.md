@@ -1,6 +1,6 @@
 ---
 title: feishu-dida-sync 项目说明
-status: candidate
+status: verified
 updated: 2026-12-03
 source: 本仓库实现与 GitHub Actions 实测
 tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
@@ -8,14 +8,14 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 # feishu-dida-sync — 飞书任务 → 飞书多维表格 → 滴答清单 自动同步
 
-> **一句话**：GitHub Actions 每 2 小时自动把飞书原生任务（含历史已完成）同步进飞书多维表格「待办任务」（唯一事实源），再把有效任务单向同步到滴答清单 🍵CHAGEE 作为执行视图。
+> **一句话**：GitHub Actions 每小时把飞书原生任务同步到多维表格，再将有效任务同步到滴答清单，并在成功运行后按策略发送飞书私聊通知。
 
 ## 项目定位
 
 | 维度 | 说明 |
 |------|------|
 | **数据流** | 阶段 1：飞书原生任务 → 飞书多维表格「待办任务」；阶段 2：多维表格 → 滴答清单（执行视图），全链路**单向同步** |
-| **运行方式** | GitHub Actions 定时云端执行（`cron: 0 */2 * * *` UTC） |
+| **运行方式** | GitHub Actions 每小时定时执行（`cron: 0 * * * *` UTC），手动触发后强制发送成功通知 |
 | **仓库地址** | `https://github.com/putao0513/feishu-dida-sync` |
 | **幂等机制** | `state/task_mapping.json`（飞书任务 GUID ↔ record_id）+ `state/mapping.json`（record_id ↔ 滴答 taskId） |
 
@@ -29,7 +29,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
                                             core.py (阶段 2) ──(滴答 Open API)──→ 滴答清单 🍵CHAGEE
                                                    ↑
                                              GitHub Actions
-                                    每 2 小时定时触发 + 自动滚动刷新飞书 user refresh_token
+                                    每小时触发 + 自动滚动 refresh_token + 成功私聊通知
 ```
 
 ### 核心组件
@@ -37,10 +37,10 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | 文件 | 职责 | 关键点 |
 |------|------|--------|
 | `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | 所有非敏感配置已硬编码在 `_BUILTIN` |
-| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --source auto\|api\|cli]` | `--run` 真实写入，不加只预览；默认依次执行阶段 1 + 阶段 2 |
+| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --source auto\|api\|cli --notify\|--notify-always]` | `--notify` 仅变更时发通知；`--notify-always` 用于手动验收 |
 | `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | `python feishu_oauth.py auth` / `refresh` / `status` |
 | `oauth.py` | 滴答 OAuth2 授权、token 刷新、列清单 | `python oauth.py auth` / `status` |
-| `.github/workflows/sync.yml` | GitHub Actions 工作流 | 每 2 小时 cron + 手动触发 + 自动回写 `FEISHU_USER_REFRESH_TOKEN` Secret |
+| `.github/workflows/sync.yml` | GitHub Actions 工作流 | 每小时 cron + 手动触发 + 自动轮换 Secret + 飞书通知 |
 
 ### 已废弃（仓库中仍保留，不再使用）
 
@@ -60,10 +60,18 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
    - `summary` → `任务名称`；`description` → `任务描述`；`due.timestamp` → `截止日期`；`url` → `超链接`
    - `source`：`2` → `飞书消息转任务`；`6` → `飞书文档任务`；其它值 → `飞书任务`
    - `created_at`、`completed_at`：兼容毫秒时间戳、`YYYY-MM-DD HH:MM:SS` 与 ISO8601，转换为毫秒写入 `任务创建时间`、`完成时间`；未完成任务不写完成时间
-   - 评论使用用户态 `task:comment:read` 权限读取，按创建时间正序写入 `进度更新`；评论接口失败按空评论处理；无评论时不写该字段，保护手工进度
+   - 任务 `creator.id` 与评论发言人通过 Contact API 解析中文姓名；仅当 `提出人or对接人` 为空时补入创建人姓名，权限或接口失败静默降级
+   - 评论使用用户态 `task:comment:read` 权限读取，按创建时间正序写入 `[YYYY-MM-DD HH:mm] 姓名：评论`；评论接口失败按空评论处理；无评论时不写 `进度更新`，保护手工进度
    - `status` → `状态`：飞书完成同步写 `已完成`；飞书未完成时，若多维表格已手动改为 `进行中` 则保留 `进行中` 不覆写
    - `处置状态`（默认 `有效`）、`优先级`（默认 `中优先级`）**仅新建时写入**，更新时不覆盖人工存档/回收站或优先级调整
 4. **未配置容错**：若未配置 `FEISHU_USER_REFRESH_TOKEN` 且无本机 `lark-cli`，阶段 1 优雅跳过，不影响阶段 2。
+
+### 多维表格统计列与视图
+
+| 字段/视图 | 配置 | 作用 |
+|---|---|---|
+| `处理耗时(天)` (`fldfvKBHAg`) | `ROUND(DAYS([完成时间],[任务创建时间]),1)`；任一时间为空时返回空 | 完成任务处理时长，单位天 |
+| `任务统计` (`vewbVR1H3q`) | 表格视图，按 `来源`、`状态` 分组 | 按来源和状态查看任务数量 |
 
 ### 阶段 2：飞书多维表格 → 滴答同步逻辑
 
@@ -78,6 +86,12 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
    - 更新：`POST /task/{taskId}`（body 必须带 `id`），状态 `0=未完成`、`2=已完成`
    - 清理：飞书记录被删除或处置为无效时，调用 `DELETE /project/{projectId}/task/{taskId}`
 4. **保存映射**：`state/mapping.json` 自动 commit + push 回仓库
+
+### 成功通知
+
+- 两阶段错误列表均为空，且有实际执行变更时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。
+- 通知发送优先使用 tenant token，失败时尝试 user token；发送失败记录 `notification.notify_error`，不改变同步退出结果。
+- 通知汇总两阶段扫描与新增/更新/删除/跳过数，最多附 8 条新增或更新任务标题及 Actions 运行链接。
 
 ### 字段映射（飞书 → 滴答）
 

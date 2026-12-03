@@ -33,6 +33,7 @@ _BUILTIN = {
         "disposition": "处置状态",
         "priority": "优先级",
         "business": "业务方",
+        "creator": "提出人or对接人",
         "source": "来源",
         "created_at": "任务创建时间",
         "completed_at": "完成时间",
@@ -126,6 +127,7 @@ def _write(path, obj):
 
 _feishu_token_cache = {"token": "", "expires": 0.0}
 _feishu_user_token_cache = {"token": "", "expires": 0.0}
+_user_name_cache = {}
 
 
 def _feishu_token():
@@ -202,6 +204,27 @@ def _feishu_api(method, path, body=None, token=None):
     if resp.get("code") != 0:
         raise RuntimeError("飞书 API %s: %s" % (resp.get("code"), resp.get("msg", "")))
     return resp.get("data", {})
+
+
+def _resolve_user_name(open_id, user_token=None):
+    """Resolve an open_id to a display name; cache misses and failures as empty."""
+    import urllib.parse
+    key = str(open_id or "").strip()
+    if not key:
+        return ""
+    if key in _user_name_cache:
+        return _user_name_cache[key]
+    name = ""
+    try:
+        token = user_token or _feishu_user_token()
+        path = "/contact/v3/users/%s?user_id_type=open_id" % urllib.parse.quote(key, safe="")
+        data = _feishu_api("GET", path, token=token)
+        user = data.get("user") or data
+        name = str(user.get("name") or "").strip()
+    except Exception:
+        pass
+    _user_name_cache[key] = name
+    return name
 
 
 def lark(args, payload=None):
@@ -394,6 +417,7 @@ def _normalize_feishu_task(task):
     due_ms = _parse_task_due_ms(task)
     created_ms = _parse_task_time_ms(task.get("created_at"))
     completed_ms = _parse_task_time_ms(task.get("completed_at"))
+    creator = task.get("creator") or {}
     return {
         "guid": guid,
         "summary": summary,
@@ -404,6 +428,8 @@ def _normalize_feishu_task(task):
         "source_label": _source_label(task.get("source")),
         "created_ms": created_ms,
         "completed_ms": completed_ms,
+        "creator_id": str(creator.get("id") or creator.get("open_id") or "").strip(),
+        "creator_name": "",
         "comments_text": "",
     }
 
@@ -465,13 +491,19 @@ def _format_task_comments(comments):
         if not content:
             continue
         created_ms = _parse_task_time_ms(comment.get("created_at") or comment.get("create_time"))
-        normalized.append((created_ms if created_ms is not None else 0, content))
+        if created_ms is None:
+            continue
+        creator = comment.get("creator") or {}
+        open_id = creator.get("id") or creator.get("open_id") or ""
+        name = _resolve_user_name(open_id)
+        normalized.append((created_ms, name, content))
     normalized.sort(key=lambda x: x[0])
     tz = datetime.timezone(datetime.timedelta(hours=8))
     lines = []
-    for created_ms, content in normalized:
-        stamp = datetime.datetime.fromtimestamp(created_ms / 1000, tz).strftime("%Y-%m-%d %H:%M") if created_ms else "未知时间"
-        lines.append("[%s] %s" % (stamp, content))
+    for created_ms, name, content in normalized:
+        stamp = datetime.datetime.fromtimestamp(created_ms / 1000, tz).strftime("%Y-%m-%d %H:%M")
+        speaker = (name + "：") if name else ""
+        lines.append("[%s] %s%s" % (stamp, speaker, content))
     return "\n".join(lines)
 
 
@@ -544,6 +576,7 @@ def _task_hash(task):
         task.get("created_ms"),
         task.get("completed_ms"),
         task.get("comments_text"),
+        task.get("creator_name"),
     ], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
@@ -576,6 +609,9 @@ def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
         f["status"]: target_status,
         f["source"]: task["source_label"],
     }
+    existing_creator = str((existing_row or {}).get(f["creator"]) or "").strip()
+    if task.get("creator_name") and not existing_creator:
+        fields[f["creator"]] = task["creator_name"]
     if task["url"]:
         fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
     if task["due_ms"] is not None:
@@ -635,6 +671,8 @@ def sync_feishu_tasks_to_bitable(run=False, limit=0, source="auto"):
 
     for task in tasks:
         task["comments_text"] = _load_task_comments(task["guid"], mode)
+        if task.get("creator_id"):
+            task["creator_name"] = _resolve_user_name(task["creator_id"])
 
     rows = feishu_list()
     row_by_id = {r["record_id"]: r for r in rows}
@@ -934,6 +972,70 @@ def sync_once(run=False, limit=0):
         "executed": executed,
         "errors": errors,
     }
+
+
+def _notify_error_text(exc):
+    import re
+    text = str(exc) or type(exc).__name__
+    text = re.sub(r"(?i)(access[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret)(\s*[=:]\s*)[^\s,;]+", r"\1\2[redacted]", text)
+    text = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [redacted]", text)
+    return text[:180]
+
+
+def notify_feishu_success(result, run_url="", force=False):
+    """Send a best-effort Feishu DM after a clean sync; notification errors never fail sync."""
+    import os
+    stages = [result.get("tasks_to_bitable") or {}, result.get("bitable_to_dida") or {}]
+    errors = [e for stage in stages for e in (stage.get("errors") or [])]
+    if errors:
+        return {"notified": False, "reason": "sync_errors"}
+    executed_count = sum(len(stage.get("executed") or []) for stage in stages)
+    if executed_count == 0 and not force:
+        return {"notified": False, "reason": "no_changes"}
+
+    stage1 = stages[0]
+    stage2 = stages[1]
+    count1 = stage1.get("counts") or {}
+    count2 = stage2.get("counts") or {}
+    lines = [
+        "✅ 飞书任务同步完成",
+        "飞书任务 → 多维表格：扫描 %s 条，新增 %s / 更新 %s / 跳过 %s" % (
+            stage1.get("scanned", 0), count1.get("create", 0), count1.get("update", 0), count1.get("skip", 0)),
+    ]
+    plans = {item.get("guid"): item for item in (stage1.get("plan") or []) if item.get("guid")}
+    titles = []
+    for item in stage1.get("executed") or []:
+        if item.get("action") not in ("create", "update"):
+            continue
+        planned = plans.get(item.get("guid")) or {}
+        title = str(planned.get("title") or "").replace("\r", " ").replace("\n", " ").strip()
+        if title and title not in titles:
+            titles.append(title)
+        if len(titles) >= 8:
+            break
+    if titles:
+        lines.extend("- " + title for title in titles)
+    lines.append("多维表格 → 滴答清单：扫描 %s 条，新增 %s / 更新 %s / 删除 %s / 跳过 %s" % (
+        stage2.get("scanned", 0), count2.get("create", 0), count2.get("update", 0),
+        count2.get("delete", 0), count2.get("skip", 0)))
+    if run_url:
+        lines.append("运行记录：" + str(run_url).strip())
+    message = "\n".join(lines)
+    recipient = (os.getenv("FEISHU_NOTIFY_OPEN_ID") or "ou_2f18a355b9d39a19336c9f370eed4664").strip()
+    body = {"receive_id": recipient, "msg_type": "text",
+            "content": json.dumps({"text": message}, ensure_ascii=False)}
+    failures = []
+    try:
+        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_token())
+        return {"notified": True, "channel": "tenant_access_token"}
+    except Exception as e:
+        failures.append("tenant: " + _notify_error_text(e))
+    try:
+        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_user_token())
+        return {"notified": True, "channel": "user_access_token"}
+    except Exception as e:
+        failures.append("user: " + _notify_error_text(e))
+    return {"notified": False, "notify_error": "; ".join(failures)}
 
 
 def status():
