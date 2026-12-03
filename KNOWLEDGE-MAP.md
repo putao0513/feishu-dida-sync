@@ -66,7 +66,7 @@ tags: [索引, 知识图谱, 跨agent共享]
 
 | `CLAUDE.md` | Claude Code 入口，指向 AGENTS.md | verified | 新建 |
 
-| `README.md` | 项目架构、配置、双阶段流程与运行验证 | verified | 2026-12-03 补充统计字段、通知与每小时定时，Run #47085547222 success，含私聊通知成功 |
+| `README.md` | 项目架构、配置、双阶段流程与运行验证 | verified | 2026-12-03 补齐上线状态、字段映射、运维恢复与三次 Actions 验收记录 |
 
 | `KNOWLEDGE-MAP.md` | 本索引 | candidate | 2026-12-03 更新 |
 
@@ -175,3 +175,5 @@ tags: [索引, 知识图谱, 跨agent共享]
 
 
 | 2026-12-03 | 本次 | 新增姓名解析与通知，设置每小时同步，并创建处理耗时公式列及分组统计视图 | core.py、sync.py、sync.yml、README.md | 本次更新 |
+
+| 2026-12-03 | Codex | 完整补齐 README 最新上线状态、字段映射、运维恢复手册与三次 Actions 验收记录 | `README.md` | 本次更新 |

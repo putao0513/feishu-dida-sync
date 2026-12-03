@@ -10,6 +10,12 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 > **一句话**：GitHub Actions 每小时把飞书原生任务同步到多维表格，再将有效任务同步到滴答清单，并在成功运行后按策略发送飞书私聊通知。
 
+## 项目状态与最新进度
+
+> **状态：已正式上线 · `verified`**。GitHub Actions 每 1 小时自动运行双阶段同步；每次运行自动滚动更新飞书 `refresh_token`，成功且符合通知策略时向本人发送飞书私聊通知。电脑关机不影响云端运行。
+
+最近验收：Run [#47081202258](https://github.com/putao0513/feishu-dida-sync/actions/runs/47081202258)、[#47081543497](https://github.com/putao0513/feishu-dida-sync/actions/runs/47081543497)、[#47085547222](https://github.com/putao0513/feishu-dida-sync/actions/runs/47085547222)。其中最新一次扫描飞书任务 5 条并更新 5 条，阶段 1 错误 0；滴答扫描 50 条、跳过 36 条、执行 0、错误 0；refresh token 轮换成功，飞书通知 `notified: true`。
+
 ## 项目定位
 
 | 维度 | 说明 |
@@ -70,6 +76,9 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 | 字段/视图 | 配置 | 作用 |
 |---|---|---|
+| `来源` (`fldsmfhu5z`) | 飞书 `source=2/6/其它` 分别映射为飞书消息转任务 / 飞书文档任务 / 飞书任务 | 任务来源统计与滴答来源标识 |
+| `任务创建时间` (`fld2gHon8U`) | 对应飞书 `created_at` | 统计任务创建时间 |
+| `完成时间` (`fldx5FSRg3`) | 对应飞书 `completed_at`；未完成任务留空 | 统计任务完成时间 |
 | `处理耗时(天)` (`fldfvKBHAg`) | `ROUND(DAYS([完成时间],[任务创建时间]),1)`；任一时间为空时返回空 | 完成任务处理时长，单位天 |
 | `任务统计` (`vewbVR1H3q`) | 表格视图，按 `来源`、`状态` 分组 | 按来源和状态查看任务数量 |
 
@@ -89,7 +98,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 ### 成功通知
 
-- 两阶段错误列表均为空，且有实际执行变更时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。
+- 两阶段错误列表均为空，且有实际执行变更时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。定时运行无变更时安静空跑，不打扰。
 - 通知发送优先使用 tenant token，失败时尝试 user token；发送失败记录 `notification.notify_error`，不改变同步退出结果。
 - 通知汇总两阶段扫描与新增/更新/删除/跳过数，最多附 8 条新增或更新任务标题及 Actions 运行链接。
 
@@ -128,6 +137,13 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 ### 内置配置（`core.py` 的 `_BUILTIN`，无需配置）
 
 飞书 Base Token、Table ID、字段映射、筛选条件、优先级映射、滴答 API 地址等非敏感配置已硬编码。
+
+## 日常运维红线与恢复手册
+
+- 云端接管后，日常**不要在本地运行 `python sync.py`**。飞书 `refresh_token` 每次刷新都会滚动，本地与云端并行运行可能争抢令牌并导致下一次云端授权失败。
+- 手动同步或验收：打开仓库 [Actions](https://github.com/putao0513/feishu-dida-sync/actions)，选择 `Sync Feishu to Dida` → `Run workflow`。手动触发会强制发送成功验收通知，即使本次没有数据变更。
+- 若 `FEISHU_USER_REFRESH_TOKEN` 失效：在已安装依赖的本机终端运行 `python feishu_oauth.py auth` 完成飞书用户授权；随后运行 `gh secret set FEISHU_USER_REFRESH_TOKEN -R putao0513/feishu-dida-sync`，按提示粘贴新 token。命令通常约 1 分钟完成。只把值写入 GitHub Secret，不粘贴到聊天、文档或命令参数中。
+- 恢复后到 Actions 手动 `Run workflow`，确认运行成功、token 自动轮换以及飞书私聊通知结果。
 
 ## 本地开发
 
@@ -209,4 +225,7 @@ python oauth.py projects
 | 飞书原生任务云端定时同步 + Secret 自动轮换 | ✅ verified | Runs #47081202258 / #47081543497；本次 #47085547222 轮换成功 |
 | 每小时定时触发 | ✅ verified | workflow cron 为每小时；Runs #47081202258 / #47081543497 success |
 | 双轮幂等验收 | ✅ verified | Runs #47081202258 / #47081543497：连续云端运行验证自动轮换与幂等 |
-| 飞书同步成功私聊通知 | ✅ verified | Run #47085547222：notified: true，tenant token 通道 |
+| 飞书同步成功私聊通知 | ✅ verified | Run #47085547222：notified: true，tenant token 通道；无变更定时空跑不通知，`workflow_dispatch` 强制通知 |
+| Run #47081202258 | ✅ verified | 双阶段云端真实同步成功；状态映射成功并完成飞书 refresh token 自动轮换 |
+| Run #47081543497 | ✅ verified | 新 refresh token 再次可用；连续运行幂等，无重复写入 |
+| Run #47085547222 | ✅ verified | 飞书任务扫描 5、更新 5、错误 0；滴答扫描 50、跳过 36、执行 0、错误 0；token 轮换成功；`notified: true`；完成记录公式样本 21 天 |
