@@ -35,6 +35,7 @@ _BUILTIN = {
         "business": "业务方",
         "creator": "提出人or对接人",
         "source": "来源",
+        "record_type": "记录类型",
         "created_at": "任务创建时间",
         "completed_at": "完成时间",
         "progress": "进度更新",
@@ -43,6 +44,7 @@ _BUILTIN = {
         "default_status": "待办",
         "default_disposition": "有效",
         "default_priority": "中优先级",
+        "default_record_type": "日常待办",
     },
     "sync": {
         "priority_map": {"高优先级": 5, "中优先级": 3, "低优先级": 1},
@@ -625,6 +627,7 @@ def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
     if is_create:
         fields[f["disposition"]] = d["default_disposition"]
         fields[f["priority"]] = d["default_priority"]
+        fields[f["record_type"]] = d["default_record_type"]
     return fields
 
 
@@ -772,6 +775,7 @@ def build_fields(p):
         f["status"]: [d["default_status"]],
         f["disposition"]: [d["default_disposition"]],
         f["priority"]: [p.get("priority") or d["default_priority"]],
+        f["record_type"]: [p.get("record_type") or d["default_record_type"]],
     }
     if p.get("url"):
         fields[f["url"]] = p["url"]
@@ -813,7 +817,7 @@ def capture(p):
 def _hash(row):
     c = cfg()
     f = c["fields"]
-    keys = (f["title"], f["content"], f["due"], f["priority"], f["status"], f["disposition"], f["source"])
+    keys = (f["title"], f["content"], f["due"], f["priority"], f["status"], f["disposition"], f["source"], f["record_type"])
     raw = json.dumps([*[row.get(k) for k in keys], row.get("_url_link")], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
@@ -837,15 +841,19 @@ def build_task(row, task_id=None):
     c = cfg()
     f, s = c["fields"], c["sync"]
     title = (row.get(f["title"]) or "").strip() or "(untitled)"
+    record_types = _as_values(row.get(f["record_type"]))
     source_values = _as_values(row.get(f["source"]))
-    if any(str(value).startswith("飞书") for value in source_values) and not title.startswith("[飞书任务]"):
+    is_prd = "PRD 管理" in record_types
+    if is_prd and not title.startswith("[PRD]"):
+        title = "[PRD] " + title
+    elif (not is_prd) and any(str(value).startswith("飞书") for value in source_values) and not title.startswith("[飞书任务]"):
         title = "[飞书任务] " + title
     desc = row.get(f["content"]) or ""
     ref = "[feishu] %s?table=%s  record_id=%s" % (c["base_url"], c["table_id"], row["record_id"])
     direct_url = row.get("_url_link") or ""
     pieces = [desc] if desc else []
     if direct_url:
-        pieces.append("飞书任务：%s" % direct_url)
+        pieces.append("%s：%s" % ("PRD 文档" if is_prd else "飞书任务", direct_url))
     pieces.append(ref)
     desc = "\n\n".join(pieces)
     pri = row.get(f["priority"]) or []

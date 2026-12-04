@@ -4,7 +4,7 @@ title: feishu-dida-sync 知识索引
 
 status: candidate
 
-updated: 2026-12-03
+updated: 2026-12-04
 
 source: 本仓库实现与 GitHub Actions 实测记录
 
@@ -177,3 +177,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-12-03 | 本次 | 新增姓名解析与通知，设置每小时同步，并创建处理耗时公式列及分组统计视图 | core.py、sync.py、sync.yml、README.md | 本次更新 |
 
 | 2026-12-03 | Codex | 完整补齐 README 最新上线状态、字段映射、运维恢复手册与三次 Actions 验收记录 | `README.md` | 本次更新 |
+| 2026-12-04 | Antigravity | 合并原「PRD 管理台」至主表，新增 `记录类型` 与 5 个精简 PRD 字段及视图；`core.py` 适配 `记录类型` 默认值与 `[PRD] ` 滴答前缀 | `core.py`、`README.md` | 本次更新 |
