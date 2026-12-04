@@ -20,6 +20,7 @@ jobs:
           python-version: '3.10'
 
       - name: Run sync
+        id: run_sync
         env:
           # ── 飞书 API 凭据 ──
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
@@ -61,3 +62,12 @@ jobs:
           git diff --cached --quiet || git commit -m "Auto: update sync mappings [skip ci]"
           git push
         if: always()
+
+      - name: Fallback failure alert (non-sync step failure)
+        if: failure() && steps.run_sync.outcome == 'success'
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python -c "import os, core; core.notify_feishu_failure(error_text='Actions 后置步骤（Token 轮换或 mapping 提交）执行失败', run_url=os.getenv('GITHUB_RUN_URL', ''))"

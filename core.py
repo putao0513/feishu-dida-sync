@@ -36,6 +36,11 @@ _BUILTIN = {
         "creator": "提出人or对接人",
         "source": "来源",
         "record_type": "记录类型",
+        "prd_code": "PRD 编号",
+        "prd_stage": "PRD 阶段",
+        "prd_version": "版本",
+        "prd_doubt": "存疑点状态",
+        "prd_progress": "进度%",
         "created_at": "任务创建时间",
         "completed_at": "完成时间",
         "progress": "进度更新",
@@ -817,7 +822,11 @@ def capture(p):
 def _hash(row):
     c = cfg()
     f = c["fields"]
-    keys = (f["title"], f["content"], f["due"], f["priority"], f["status"], f["disposition"], f["source"], f["record_type"])
+    keys = (
+        f["title"], f["content"], f["due"], f["priority"], f["status"],
+        f["disposition"], f["source"], f["record_type"], f["business"],
+        f["prd_stage"], f["prd_version"], f["prd_doubt"], f["prd_progress"],
+    )
     raw = json.dumps([*[row.get(k) for k in keys], row.get("_url_link")], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
@@ -837,6 +846,12 @@ def _as_values(value):
     return value if isinstance(value, list) else [value]
 
 
+def _clean_tag(text):
+    import re
+    s = re.sub(r"[/\\\s]+", "-", str(text or "").strip()).strip("-")
+    return s[:30]
+
+
 def build_task(row, task_id=None):
     c = cfg()
     f, s = c["fields"], c["sync"]
@@ -851,7 +866,23 @@ def build_task(row, task_id=None):
     desc = row.get(f["content"]) or ""
     ref = "[feishu] %s?table=%s  record_id=%s" % (c["base_url"], c["table_id"], row["record_id"])
     direct_url = row.get("_url_link") or ""
-    pieces = [desc] if desc else []
+    pieces = []
+    if is_prd:
+        meta_parts = []
+        stage = (_as_values(row.get(f["prd_stage"])) or [""])[0]
+        prog = str(row.get(f["prd_progress"]) or "").strip()
+        if stage:
+            meta_parts.append("阶段：%s%s" % (stage, (" (%s%%)" % prog) if prog != "" else ""))
+        ver = (_as_values(row.get(f["prd_version"])) or [""])[0]
+        if ver:
+            meta_parts.append("版本：%s" % ver)
+        doubt = (_as_values(row.get(f["prd_doubt"])) or [""])[0]
+        if doubt:
+            meta_parts.append("存疑：%s" % doubt)
+        if meta_parts:
+            pieces.append("📌 " + " | ".join(meta_parts))
+    if desc:
+        pieces.append(desc)
     if direct_url:
         pieces.append("%s：%s" % ("PRD 文档" if is_prd else "飞书任务", direct_url))
     pieces.append(ref)
@@ -859,6 +890,13 @@ def build_task(row, task_id=None):
     pri = row.get(f["priority"]) or []
     if isinstance(pri, str):
         pri = [pri]
+    tags = []
+    if is_prd:
+        tags.append("PRD")
+    for biz in _as_values(row.get(f["business"])):
+        t = _clean_tag(biz)
+        if t and t not in tags:
+            tags.append(t)
     task = {
         "title": title,
         "content": desc,
@@ -866,6 +904,8 @@ def build_task(row, task_id=None):
         "status": 2 if "已完成" in _as_values(row.get(f["status"])) else 0,
         "projectId": s["project_id"],
     }
+    if tags:
+        task["tags"] = tags
     if row.get(f["due"]):
         task["dueDate"] = normalize_due(row[f["due"]])
     if task_id:
@@ -902,6 +942,79 @@ def dida_request(method, path, body=None, _retry=True):
         raise
 
 
+def _sync_dida_completions_to_bitable(rows, mapping, run=False):
+    """反向轻量闭环：滴答已勾选完成但多维表格仍未完成时，自动回写多维表格状态与完成时间。"""
+    import urllib.error
+    c = cfg()
+    f = c["fields"]
+    pid = c["sync"].get("project_id")
+    token_ok = bool(c["dida"].get("token")) and c["dida"].get("enabled")
+    can_write_bitable = bool(c["feishu"].get("app_id") and c["feishu"].get("app_secret"))
+    dry = (not run) or c["dry_run"] or (not can_write_bitable)
+    result = {"checked": 0, "completed_in_dida": [], "executed": [], "errors": []}
+    if not token_ok or not pid or not mapping:
+        return result
+
+    candidates = []
+    for row in rows:
+        rid = row["record_id"]
+        if "有效" not in _as_values(row.get(f["disposition"])):
+            continue
+        if "已完成" in _as_values(row.get(f["status"])):
+            continue
+        tid = (mapping.get(rid) or {}).get("taskId")
+        if tid:
+            candidates.append((row, tid))
+    if not candidates:
+        return result
+
+    try:
+        pdata = dida_request("GET", "/project/%s/data" % pid)
+        open_ids = {t.get("id") for t in (pdata.get("tasks") or []) if isinstance(t, dict) and t.get("id")}
+    except Exception as e:
+        result["errors"].append({"record_id": "dida_project_data", "error": _notify_error_text(e)})
+        return result
+
+    for row, tid in candidates:
+        result["checked"] += 1
+        if tid in open_ids:
+            continue
+        try:
+            task_detail = dida_request("GET", "/project/%s/task/%s" % (pid, tid))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue  # 滴答侧被删除的任务不误标为已完成
+            result["errors"].append({"record_id": row["record_id"], "error": _notify_error_text(e)})
+            continue
+        except Exception as e:
+            result["errors"].append({"record_id": row["record_id"], "error": _notify_error_text(e)})
+            continue
+
+        if not isinstance(task_detail, dict) or task_detail.get("status") != 2:
+            continue
+
+        completed_ms = _parse_task_time_ms(task_detail.get("completedTime")) or int(time.time() * 1000)
+        title = (row.get(f["title"]) or "").strip()
+        result["completed_in_dida"].append({"record_id": row["record_id"], "taskId": tid, "title": title})
+        if not dry:
+            try:
+                upd = {f["status"]: "已完成"}
+                if not row.get(f["completed_at"]):
+                    upd[f["completed_at"]] = completed_ms
+                feishu_bitable_update(row["record_id"], upd)
+                row[f["status"]] = "已完成"
+                if not row.get(f["completed_at"]):
+                    row[f["completed_at"]] = completed_ms
+                # 同步刷新 mapping hash，避免后续阶段 2 重复更新滴答
+                if row["record_id"] in mapping:
+                    mapping[row["record_id"]]["hash"] = _hash(row)
+                    mapping[row["record_id"]]["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                result["executed"].append({"record_id": row["record_id"], "taskId": tid, "title": title, "action": "writeback_done"})
+            except Exception as e:
+                result["errors"].append({"record_id": row["record_id"], "error": _notify_error_text(e)})
+    return result
+
+
 def sync_once(run=False, limit=0):
     c = cfg()
     token_ok = bool(c["dida"].get("token")) and c["dida"].get("enabled")
@@ -909,6 +1022,7 @@ def sync_once(run=False, limit=0):
     dry = (not run) or c["dry_run"] or not token_ok or not project_ok
     rows = feishu_list()
     mapping = _read(MAP_FILE, {})
+    writeback = _sync_dida_completions_to_bitable(rows, mapping, run=run)
     plan = []
     blank = []
     active_ids = set()
@@ -938,7 +1052,7 @@ def sync_once(run=False, limit=0):
             plan.append({"record_id": rid, "title": "(deleted or inactive)",
                          "action": "delete", "task_id": mapped["taskId"],
                          "hash": None, "task": None})
-    executed, errors = [], []
+    executed, errors = [], list(writeback.get("errors") or [])
     exec_plan = plan[:limit] if limit and limit > 0 else plan
     if not dry:
         for item in exec_plan:
@@ -972,6 +1086,7 @@ def sync_once(run=False, limit=0):
         "scanned": len(rows),
         "blank_skipped": len(blank),
         "blank_ids": blank[:20],
+        "writeback": writeback,
         "counts": {a: sum(1 for x in plan if x["action"] == a) for a in ("create", "update", "delete", "skip")},
         "blockers": [b for b, ok in (("dida.token/enabled", token_ok),
                                      ("sync.project_id", project_ok),
@@ -990,14 +1105,33 @@ def _notify_error_text(exc):
     return text[:180]
 
 
+def _send_feishu_dm(message):
+    import os
+    recipient = (os.getenv("FEISHU_NOTIFY_OPEN_ID") or "ou_2f18a355b9d39a19336c9f370eed4664").strip()
+    body = {"receive_id": recipient, "msg_type": "text",
+            "content": json.dumps({"text": message}, ensure_ascii=False)}
+    failures = []
+    try:
+        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_token())
+        return {"notified": True, "channel": "tenant_access_token"}
+    except Exception as e:
+        failures.append("tenant: " + _notify_error_text(e))
+    try:
+        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_user_token())
+        return {"notified": True, "channel": "user_access_token"}
+    except Exception as e:
+        failures.append("user: " + _notify_error_text(e))
+    return {"notified": False, "notify_error": "; ".join(failures)}
+
+
 def notify_feishu_success(result, run_url="", force=False):
     """Send a best-effort Feishu DM after a clean sync; notification errors never fail sync."""
-    import os
     stages = [result.get("tasks_to_bitable") or {}, result.get("bitable_to_dida") or {}]
     errors = [e for stage in stages for e in (stage.get("errors") or [])]
     if errors:
         return {"notified": False, "reason": "sync_errors"}
-    executed_count = sum(len(stage.get("executed") or []) for stage in stages)
+    wb_exec = len(((stages[1].get("writeback") or {}).get("executed") or []))
+    executed_count = sum(len(stage.get("executed") or []) for stage in stages) + wb_exec
     if executed_count == 0 and not force:
         return {"notified": False, "reason": "no_changes"}
 
@@ -1023,27 +1157,152 @@ def notify_feishu_success(result, run_url="", force=False):
             break
     if titles:
         lines.extend("- " + title for title in titles)
+    if wb_exec > 0:
+        lines.append("滴答已完成 → 回写多维表格：%d 条" % wb_exec)
+        for item in (stage2.get("writeback") or {}).get("executed") or []:
+            if item.get("title"):
+                lines.append("- [已完成] " + str(item["title"]).strip())
     lines.append("多维表格 → 滴答清单：扫描 %s 条，新增 %s / 更新 %s / 删除 %s / 跳过 %s" % (
         stage2.get("scanned", 0), count2.get("create", 0), count2.get("update", 0),
         count2.get("delete", 0), count2.get("skip", 0)))
     if run_url:
         lines.append("运行记录：" + str(run_url).strip())
-    message = "\n".join(lines)
-    recipient = (os.getenv("FEISHU_NOTIFY_OPEN_ID") or "ou_2f18a355b9d39a19336c9f370eed4664").strip()
-    body = {"receive_id": recipient, "msg_type": "text",
-            "content": json.dumps({"text": message}, ensure_ascii=False)}
-    failures = []
-    try:
-        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_token())
-        return {"notified": True, "channel": "tenant_access_token"}
-    except Exception as e:
-        failures.append("tenant: " + _notify_error_text(e))
-    try:
-        _feishu_api("POST", "/im/v1/messages?receive_id_type=open_id", body, token=_feishu_user_token())
-        return {"notified": True, "channel": "user_access_token"}
-    except Exception as e:
-        failures.append("user: " + _notify_error_text(e))
-    return {"notified": False, "notify_error": "; ".join(failures)}
+    return _send_feishu_dm("\n".join(lines))
+
+
+def notify_feishu_failure(result=None, error_text="", run_url=""):
+    """同步出现异常或接口报错时发送飞书私聊告警（走 tenant_access_token，不受个人 token 失效影响）。"""
+    result = result or {}
+    err_lines = []
+    if error_text:
+        err_lines.append("运行时异常：" + _notify_error_text(error_text))
+    for label, key in (("阶段 1（飞书任务→多维表格）", "tasks_to_bitable"), ("阶段 2（多维表格↔滴答）", "bitable_to_dida")):
+        st = result.get(key) or {}
+        for b in st.get("blockers") or []:
+            err_lines.append("%s 阻塞：%s" % (label, b))
+        for e in (st.get("errors") or [])[:5]:
+            k = e.get("record_id") or e.get("guid") or "unknown"
+            err_lines.append("%s [%s]：%s" % (label, k, _notify_error_text(e.get("error", ""))))
+    if not err_lines:
+        return {"notified": False, "reason": "no_errors"}
+
+    joined = "\n".join(err_lines)
+    hints = []
+    low = joined.lower()
+    if "401" in low or "dida" in low:
+        hints.append("滴答 Token 过期：本机运行 python oauth.py auth 后更新 GitHub Secret DIDA_TOKEN")
+    if "refresh_token" in low or "user_access_token" in low or "20003" in low or "20004" in low:
+        hints.append("飞书用户态令牌失效：本机运行 python feishu_oauth.py auth 后更新 Secret FEISHU_USER_REFRESH_TOKEN")
+
+    lines = ["⚠️ 飞书-滴答同步异常告警"] + ["- " + x for x in err_lines[:8]]
+    if hints:
+        lines.append("排查建议：")
+        lines.extend("• " + h for h in hints)
+    if run_url:
+        lines.append("运行日志：" + str(run_url).strip())
+    return _send_feishu_dm("\n".join(lines))
+
+
+def build_daily_digest():
+    """生成工作日早 9 点飞书私聊简报：逾期/今日到期、PRD 进展与卡点、日常待办统计。"""
+    import datetime
+    c = cfg()
+    f = c["fields"]
+    rows = feishu_list()
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    now = datetime.datetime.now(tz)
+    today = now.date()
+    week_ago = now - datetime.timedelta(days=7)
+
+    overdue, due_today, prds = [], [], []
+    todo_cnt = doing_cnt = done_week_cnt = 0
+    done_durations = []
+
+    for row in rows:
+        if "有效" not in _as_values(row.get(f["disposition"])):
+            continue
+        title = (row.get(f["title"]) or "").strip()
+        if not title:
+            continue
+        rtypes = _as_values(row.get(f["record_type"]))
+        status_vals = _as_values(row.get(f["status"]))
+        is_done = "已完成" in status_vals
+        is_prd = "PRD 管理" in rtypes
+
+        if is_prd:
+            stage = (_as_values(row.get(f["prd_stage"])) or ["未填"])[0]
+            if stage != "已归档":
+                code = str(row.get(f["prd_code"]) or "").strip()
+                prog = str(row.get(f["prd_progress"]) or "").strip()
+                doubt = (_as_values(row.get(f["prd_doubt"])) or [""])[0]
+                prds.append({"code": code, "title": title, "stage": stage, "prog": prog, "doubt": doubt})
+        else:
+            if is_done:
+                comp_ms = _parse_task_time_ms(row.get(f["completed_at"]))
+                if comp_ms and datetime.datetime.fromtimestamp(comp_ms / 1000, tz) >= week_ago:
+                    done_week_cnt += 1
+                    crt_ms = _parse_task_time_ms(row.get(f["created_at"]))
+                    if crt_ms and comp_ms >= crt_ms:
+                        done_durations.append((comp_ms - crt_ms) / 86400000.0)
+            elif "进行中" in status_vals:
+                doing_cnt += 1
+            else:
+                todo_cnt += 1
+
+        if not is_done and row.get(f["due"]):
+            due_ms = _parse_task_time_ms(row.get(f["due"]))
+            if due_ms:
+                due_date = datetime.datetime.fromtimestamp(due_ms / 1000, tz).date()
+                prefix = "[PRD] " if is_prd else ""
+                if due_date < today:
+                    overdue.append(((today - due_date).days, prefix + title))
+                elif due_date == today:
+                    due_today.append(prefix + title)
+
+    overdue.sort(key=lambda x: -x[0])
+    lines = ["☀️ 工作日待办与 PRD 晨报（%s）" % today.strftime("%Y-%m-%d")]
+
+    if overdue or due_today:
+        lines.append("\n🔴 逾期 / 今日到期（共 %d 项）：" % (len(overdue) + len(due_today)))
+        for days, t in overdue[:6]:
+            lines.append("- [逾期 %d 天] %s" % (days, t))
+        for t in due_today[:6]:
+            lines.append("- [今日到期] %s" % t)
+    else:
+        lines.append("\n🟢 逾期 / 今日到期：无")
+
+    lines.append("\n📘 PRD 推进中（%d 项）：" % len(prds))
+    if prds:
+        for p in prds[:10]:
+            head = ("%s %s" % (p["code"], p["title"])).strip()
+            tail = "%s%s" % (p["stage"], (" %s%%" % p["prog"]) if p["prog"] != "" else "")
+            if p["doubt"] == "待确认":
+                tail += " · ⚠️待确认"
+            lines.append("- %s｜%s" % (head, tail))
+    else:
+        lines.append("- 暂无进行中 PRD")
+
+    avg_txt = "，平均耗时 %.1f 天" % (sum(done_durations) / len(done_durations)) if done_durations else ""
+    lines.append("\n📋 日常待办：待办 %d · 进行中 %d · 近 7 天完成 %d%s" % (todo_cnt, doing_cnt, done_week_cnt, avg_txt))
+    lines.append("工作台：" + c["base_url"])
+    return {
+        "date": today.isoformat(),
+        "overdue_count": len(overdue),
+        "due_today_count": len(due_today),
+        "prd_count": len(prds),
+        "todo_count": todo_cnt,
+        "doing_count": doing_cnt,
+        "done_week_count": done_week_cnt,
+        "message": "\n".join(lines),
+    }
+
+
+def notify_feishu_digest(dry=False):
+    digest = build_daily_digest()
+    if dry:
+        return {"dry_run": True, "digest": digest, "notification": {"notified": False, "reason": "dry_run"}}
+    notify_res = _send_feishu_dm(digest["message"])
+    return {"dry_run": False, "digest": digest, "notification": notify_res}
 
 
 def status():

@@ -43,18 +43,15 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | 文件 | 职责 | 关键点 |
 |------|------|--------|
 | `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | 所有非敏感配置已硬编码在 `_BUILTIN` |
-| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --source auto\|api\|cli --notify\|--notify-always]` | `--notify` 仅变更时发通知；`--notify-always` 用于手动验收 |
+| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --digest --source auto\|api\|cli --notify\|--notify-always]` | `--notify` 变更通知+异常告警；`--digest --run` 发送工作日晨报 |
 | `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | `python feishu_oauth.py auth` / `refresh` / `status` |
 | `oauth.py` | 滴答 OAuth2 授权、token 刷新、列清单 | `python oauth.py auth` / `status` |
-| `.github/workflows/sync.yml` | GitHub Actions 工作流 | 每小时 cron + 手动触发 + 自动轮换 Secret + 飞书通知 |
+| `.github/workflows/sync.yml` | GitHub Actions 每小时双阶段同步与异常告警 | 每小时 cron + 手动触发 + 自动轮换 Secret + 失败兜底告警 |
+| `.github/workflows/digest.yml` | GitHub Actions 工作日早 9 点飞书私聊晨报 | `cron: 0 1 * * 1-5` UTC + 手动触发验收 |
 
-### 已废弃（仓库中仍保留，不再使用）
+### 已清理废弃文件（2026-12-04 已从仓库移除）
 
-| 文件 | 原用途 | 废弃原因 |
-|------|--------|---------|
-| `server.py` | 本地 HTTP 服务 (`127.0.0.1:8765`) | 被 GitHub Actions 取代 |
-| `index.html` | 本地控制台页面 | 同上 |
-| `scriptcat/` | 浏览器脚本（Tampermonkey） | 网站禁用右键，方案失效 |
+原本地服务与浏览器脚本方案（`server.py`、`index.html`、`scriptcat/`、`DEPLOY.md`）已被 GitHub Actions 云端架构完全取代并清理。
 
 ## 数据流详情
 
@@ -85,8 +82,9 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | `PRD 编号` / `PRD 阶段` / `版本` / `存疑点状态` / `进度%` | 5 个精简 PRD 字段（日常视图隐藏，`进度%` 仅对 PRD 行计算） | 承接原「PRD 管理台」核心管理能力 |
 | `PRD 总览` (`vewVUyOSZS`) / `PRD 进度看板` (`vewIQzywkt`) | 筛选 `记录类型=PRD 管理` 且 `处置状态=有效`；看板按 `PRD 阶段` 分组 | 与 `任务列表`（仅看 `日常待办`）视图隔离 |
 
-### 阶段 2：飞书多维表格 → 滴答同步逻辑
+### 阶段 2：飞书多维表格 ↔ 滴答同步逻辑（含完成反向回写）
 
+0. **滴答已完成反向回写**：阶段 2 执行前先比对滴答项目未完成列表，对已不在未完成列表中且 `GET /project/{pid}/task/{tid}` 确认 `status=2` 的已映射任务，自动回写多维表格 `状态=已完成` 及 `完成时间`（已填完成时间时不覆盖；404 已删除任务不误标完成）。
 1. **读取飞书记录**：调用飞书 Base API `records/search`，按筛选条件获取
    - 读取全部记录后在本地处理：有效记录（含已完成）同步到滴答；无效记录不保留滴答任务；未再返回的已映射记录按删除处理。
 2. **构建同步计划**（幂等）：
@@ -99,19 +97,21 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
    - 清理：飞书记录被删除或处置为无效时，调用 `DELETE /project/{projectId}/task/{taskId}`
 4. **保存映射**：`state/mapping.json` 自动 commit + push 回仓库
 
-### 成功通知
+### 成功通知、失败告警与工作日晨报
 
-- 两阶段错误列表均为空，且有实际执行变更时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。定时运行无变更时安静空跑，不打扰。
-- 通知发送优先使用 tenant token，失败时尝试 user token；发送失败记录 `notification.notify_error`，不改变同步退出结果。
-- 通知汇总两阶段扫描与新增/更新/删除/跳过数，最多附 8 条新增或更新任务标题及 Actions 运行链接。
+- **成功通知**：两阶段错误列表均为空，且有实际执行变更（含反向回写）时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。定时运行无变更时安静空跑，不打扰。
+- **异常告警（P0 兜底）**：任一阶段报错、阻塞或抛出异常时，优先通过 `tenant_access_token` 立刻发送飞书私聊告警（不受个人 token 失效影响），并附针对性恢复命令（如滴答 401 提示 `python oauth.py auth`，飞书令牌失效提示 `python feishu_oauth.py auth`）。
+- **工作日晨报（`digest.yml`）**：每个工作日北京时间 09:00 自动发送私聊简报，汇总逾期/今日到期事项、推进中 PRD 阶段与存疑卡点、日常待办统计与近 7 天平均耗时。
+- 通知发送优先使用 tenant token，失败时尝试 user token；发送失败记录 `notification.notify_error`。
 
 ### 字段映射（飞书 → 滴答）
 
 | 飞书字段 | 滴答字段 | 说明 |
 |----------|----------|------|
 | 任务名称 | title | 必填，空则跳过；`记录类型=PRD 管理` 加 `[PRD] ` 前缀；飞书来源日常任务加 `[飞书任务] ` 前缀 |
-| 任务描述 | content | 保留原描述并附加链接信息 |
+| 任务描述 | content | PRD 顶部自动拼接 `📌 阶段 (进度%) \| 版本 \| 存疑` 摘要，保留原描述并附链接 |
 | 超链接 | content 中 | PRD 附加 `PRD 文档：<url>`，其余附加 `飞书任务：<url>`，并附 `[feishu] <base_url>...` 记录引用 |
+| 业务方 / 记录类型 | tags | PRD 写入 `PRD` 标签，所有记录的 `业务方` 归一化后写入滴答 `tags` |
 | 截止日期 | dueDate | `normalize_due()` 去毫秒，转 UTC |
 | 任务创建时间、完成时间、进度更新 | 不同步 | 统计与评论留在多维表格，避免滴答正文冗杂 |
 | 优先级 | priority | 高=5, 中=3, 低=1 |

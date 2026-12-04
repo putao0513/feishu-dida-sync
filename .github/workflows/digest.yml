@@ -1,0 +1,25 @@
+name: Daily Work Digest
+
+on:
+  schedule:
+    - cron: '0 1 * * 1-5'  # UTC 01:00 = 北京时间工作日 09:00
+  workflow_dispatch:        # 支持手动触发验收
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Send Feishu daily digest
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python sync.py --digest --run --json

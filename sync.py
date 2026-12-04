@@ -42,33 +42,66 @@ def main():
     ap.add_argument("--dida-only", action="store_true", help="only run stage 2: bitable -> dida365")
     ap.add_argument("--source", choices=["auto", "api", "cli"], default="auto",
                     help="stage 1 feishu task source (default: auto)")
+    ap.add_argument("--digest", action="store_true", help="send daily work digest to Feishu DM")
     notify_group = ap.add_mutually_exclusive_group()
-    notify_group.add_argument("--notify", action="store_true", help="notify Feishu on changes when both stages succeed")
-    notify_group.add_argument("--notify-always", action="store_true", help="notify Feishu after a clean sync even when nothing changed")
+    notify_group.add_argument("--notify", action="store_true", help="notify Feishu on changes when both stages succeed (and alert on errors)")
+    notify_group.add_argument("--notify-always", action="store_true", help="notify Feishu after a clean sync even when nothing changed (and alert on errors)")
     args = ap.parse_args()
 
+    run_url = os.getenv("GITHUB_RUN_URL", "")
+    if args.digest:
+        try:
+            res = core.notify_feishu_digest(dry=(not args.run))
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(res["digest"]["message"])
+                print("notification:", json.dumps(res["notification"], ensure_ascii=False))
+            return 0
+        except Exception as e:
+            core.notify_feishu_failure(error_text="每日晨报生成失败: %s" % e, run_url=run_url)
+            print("ERROR:", e, file=sys.stderr)
+            return 1
+
     out = {}
-    if not args.dida_only:
-        out["tasks_to_bitable"] = core.sync_feishu_tasks_to_bitable(
-            run=args.run, limit=args.limit, source=args.source
-        )
-    if not args.tasks_only:
-        out["bitable_to_dida"] = core.sync_once(run=args.run, limit=args.limit)
+    fatal_error = ""
+    try:
+        if not args.dida_only:
+            out["tasks_to_bitable"] = core.sync_feishu_tasks_to_bitable(
+                run=args.run, limit=args.limit, source=args.source
+            )
+        if not args.tasks_only:
+            out["bitable_to_dida"] = core.sync_once(run=args.run, limit=args.limit)
+    except Exception as e:
+        fatal_error = str(e) or type(e).__name__
+        out["fatal_error"] = fatal_error
+
+    has_errors = bool(fatal_error) or any(
+        bool((out.get(k) or {}).get("errors"))
+        for k in ("tasks_to_bitable", "bitable_to_dida")
+    )
     if args.notify or args.notify_always:
-        out["notification"] = core.notify_feishu_success(
-            out, run_url=os.getenv("GITHUB_RUN_URL", ""), force=args.notify_always
-        )
+        if has_errors:
+            out["notification"] = core.notify_feishu_failure(
+                out, error_text=fatal_error, run_url=run_url
+            )
+        else:
+            out["notification"] = core.notify_feishu_success(
+                out, run_url=run_url, force=args.notify_always
+            )
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return 1 if has_errors else 0
     if "tasks_to_bitable" in out:
         _print_stage("Stage 1: Feishu Tasks -> Bitable", out["tasks_to_bitable"], args.limit)
     if "bitable_to_dida" in out:
         _print_stage("Stage 2: Bitable -> Dida365", out["bitable_to_dida"], args.limit)
+    if fatal_error:
+        print("FATAL ERROR:", fatal_error, file=sys.stderr)
     if "notification" in out:
         print("notification:", json.dumps(out["notification"], ensure_ascii=False))
-    return 0
+    return 1 if has_errors else 0
 
 
 if __name__ == "__main__":
