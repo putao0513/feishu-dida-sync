@@ -47,7 +47,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | `python feishu_oauth.py auth` / `refresh` / `status` |
 | `oauth.py` | 滴答 OAuth2 授权、token 刷新、列清单 | `python oauth.py auth` / `status` |
 | `.github/workflows/sync.yml` | GitHub Actions 每小时双阶段同步与异常告警 | 每小时 cron + 手动触发 + 自动轮换 Secret + 失败兜底告警 |
-| `.github/workflows/digest.yml` | GitHub Actions 工作日早 9 点飞书私聊晨报 | `cron: 0 1 * * 1-5` UTC + 手动触发验收 |
+| `.github/workflows/digest.yml` | GitHub Actions 工作日 10:00 飞书私聊晨报 | `cron: 0 2 * * 1-5` UTC + 手动触发验收 |
 
 ### 已清理废弃文件（2026-12-04 已从仓库移除）
 
@@ -101,7 +101,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 - **成功通知**：两阶段错误列表均为空，且有实际执行变更（含反向回写）时发送；`workflow_dispatch` 使用 `--notify-always`，无变更也发送验收消息。定时运行无变更时安静空跑，不打扰。
 - **异常告警（P0 兜底）**：任一阶段报错、阻塞或抛出异常时，优先通过 `tenant_access_token` 立刻发送飞书私聊告警（不受个人 token 失效影响），并附针对性恢复命令（如滴答 401 提示 `python oauth.py auth`，飞书令牌失效提示 `python feishu_oauth.py auth`）。
-- **工作日晨报（`digest.yml`）**：每个工作日北京时间 09:00 自动发送私聊简报，汇总逾期/今日到期事项、推进中 PRD 阶段与存疑卡点、日常待办统计与近 7 天平均耗时。
+- **工作日晨报（`digest.yml`）**：每个工作日北京时间 10:00 自动发送私聊简报，汇总逾期/今日到期事项、推进中 PRD 阶段与存疑卡点、日常待办统计与近 7 天平均耗时。
 - 通知发送优先使用 tenant token，失败时尝试 user token；发送失败记录 `notification.notify_error`。
 
 ### 字段映射（飞书 → 滴答）

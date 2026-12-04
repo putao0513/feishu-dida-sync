@@ -79,7 +79,7 @@ tags: [索引, 知识图谱, 跨agent共享]
 | `oauth.py` | 滴答 OAuth2 授权、刷新、列清单 | verified | 真实授权页跑通（localhost redirect） |
 
 | `.github/workflows/sync.yml` | 每小时双阶段同步、滴答完成回写、Secret 轮换与异常告警 | verified | 2026-12-04 增加异常兜底告警 |
-| `.github/workflows/digest.yml` | 工作日早 9 点飞书私聊晨报（逾期/PRD进展/周统计） | candidate | 2026-12-04 新增，待 Actions 验收 |
+| `.github/workflows/digest.yml` | 工作日 10:00 飞书私聊晨报（逾期/PRD进展/周统计） | verified | 2026-12-04 调整为工作日 10:00，Run #47253941617 实测通过 |
 
 | `config.example.json` | 入库模板（空凭据） | verified | 保留参考 |
 

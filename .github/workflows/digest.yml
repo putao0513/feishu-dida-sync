@@ -2,7 +2,7 @@ name: Daily Work Digest
 
 on:
   schedule:
-    - cron: '0 1 * * 1-5'  # UTC 01:00 = 北京时间工作日 09:00
+    - cron: '0 2 * * 1-5'  # UTC 02:00 = 北京时间工作日 10:00
   workflow_dispatch:        # 支持手动触发验收
 
 jobs:
