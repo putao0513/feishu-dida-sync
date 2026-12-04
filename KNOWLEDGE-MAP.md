@@ -180,3 +180,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-12-03 | Codex | 完整补齐 README 最新上线状态、字段映射、运维恢复手册与三次 Actions 验收记录 | `README.md` | 本次更新 |
 | 2026-12-04 | Antigravity | 合并原「PRD 管理台」至主表，新增 `记录类型` 与 5 个精简 PRD 字段及视图；`core.py` 适配 `记录类型` 默认值与 `[PRD] ` 滴答前缀 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-04 | Antigravity | 落地 5 项系统优化：失败私聊告警、滴答已完成反向回写、PRD 摘要/标签透传、多维表格 PRD 阶段自动联动、工作日早 9 点晨报及清理废弃文件 | `core.py`、`sync.py`、`sync.yml`、`digest.yml`、`README.md` | 本次更新 |
+| 2026-12-04 | Antigravity | 提高多维表格本地优先级：阶段 1 更新模式改为仅空值补齐与单向完成推进，绝不覆盖人工改过的标题/描述/截止日期/状态/手工进度 | `core.py`、`README.md` | 本次更新 |

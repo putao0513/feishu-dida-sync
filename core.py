@@ -599,40 +599,66 @@ def _extract_guid_from_row(row):
 
 
 def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
+    """构建飞书任务→多维表格字段；更新时坚持「多维表格本地优先」，不覆盖人工编辑过的字段。"""
     c = cfg()
     f, d = c["fields"], c["capture"]
-    existing_status = _as_values((existing_row or {}).get(f["status"]))
-    if task["completed"]:
-        target_status = "已完成"
-    elif (not is_create) and ("进行中" in existing_status):
-        # 保护你在多维表格中手动标为“进行中”的任务，不被飞书未完成状态盖回“待办”
-        target_status = "进行中"
-    else:
-        target_status = d["default_status"]
+    row = existing_row or {}
+    existing_status = _as_values(row.get(f["status"]))
 
-    fields = {
-        f["title"]: task["summary"],
-        f["content"]: task["description"],
-        f["status"]: target_status,
-        f["source"]: task["source_label"],
-    }
-    existing_creator = str((existing_row or {}).get(f["creator"]) or "").strip()
-    if task.get("creator_name") and not existing_creator:
-        fields[f["creator"]] = task["creator_name"]
-    if task["url"]:
-        fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
-    if task["due_ms"] is not None:
-        fields[f["due"]] = task["due_ms"]
-    if task.get("created_ms") is not None:
-        fields[f["created_at"]] = task["created_ms"]
-    if task["completed"] and task.get("completed_ms") is not None:
-        fields[f["completed_at"]] = task["completed_ms"]
-    if task.get("comments_text"):
-        fields[f["progress"]] = task["comments_text"]
     if is_create:
-        fields[f["disposition"]] = d["default_disposition"]
-        fields[f["priority"]] = d["default_priority"]
-        fields[f["record_type"]] = d["default_record_type"]
+        target_status = "已完成" if task["completed"] else d["default_status"]
+        fields = {
+            f["title"]: task["summary"],
+            f["content"]: task["description"],
+            f["status"]: target_status,
+            f["source"]: task["source_label"],
+            f["disposition"]: d["default_disposition"],
+            f["priority"]: d["default_priority"],
+            f["record_type"]: d["default_record_type"],
+        }
+        if task.get("creator_name"):
+            fields[f["creator"]] = task["creator_name"]
+        if task["url"]:
+            fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
+        if task["due_ms"] is not None:
+            fields[f["due"]] = task["due_ms"]
+        if task.get("created_ms") is not None:
+            fields[f["created_at"]] = task["created_ms"]
+        if task["completed"] and task.get("completed_ms") is not None:
+            fields[f["completed_at"]] = task["completed_ms"]
+        if task.get("comments_text"):
+            fields[f["progress"]] = task["comments_text"]
+        return fields
+
+    # ── 更新模式：多维表格本地人工编辑优先，仅做空值补齐与单向完成推进 ──
+    fields = {}
+    if not str(row.get(f["title"]) or "").strip() and task["summary"]:
+        fields[f["title"]] = task["summary"]
+    if not str(row.get(f["content"]) or "").strip() and task["description"]:
+        fields[f["content"]] = task["description"]
+    if not _as_values(row.get(f["source"])) and task["source_label"]:
+        fields[f["source"]] = task["source_label"]
+    if not str(row.get(f["creator"]) or "").strip() and task.get("creator_name"):
+        fields[f["creator"]] = task["creator_name"]
+    if not row.get("_url_link") and task["url"]:
+        fields[f["url"]] = {"link": task["url"], "text": "查看飞书任务"}
+    if not row.get(f["due"]) and task["due_ms"] is not None:
+        fields[f["due"]] = task["due_ms"]
+    if not row.get(f["created_at"]) and task.get("created_ms") is not None:
+        fields[f["created_at"]] = task["created_ms"]
+
+    # 状态只单向推进至「已完成」：多维表格已标「已完成」或「进行中」绝不被飞书未完成覆写回去
+    if task["completed"] and "已完成" not in existing_status:
+        fields[f["status"]] = "已完成"
+    if (task["completed"] or "已完成" in existing_status) and (not row.get(f["completed_at"])) and task.get("completed_ms") is not None:
+        fields[f["completed_at"]] = task["completed_ms"]
+
+    # 进度更新：仅当多维表格为空，或原内容本身就是同步评论格式（[YYYY-MM-DD 开头）时才同步评论，保护人工进度
+    existing_progress = str(row.get(f["progress"]) or "").strip()
+    if task.get("comments_text") and (not existing_progress or existing_progress.startswith("[20")):
+        if existing_progress != task["comments_text"]:
+            fields[f["progress"]] = task["comments_text"]
+
     return fields
 
 
@@ -715,6 +741,8 @@ def sync_feishu_tasks_to_bitable(run=False, limit=0, source="auto"):
 
         existing_row = row_by_id.get(record_id) if record_id else None
         fields = _build_bitable_fields_from_task(task, is_create=(action == "create"), existing_row=existing_row)
+        if action == "update" and not fields:
+            action = "skip"
         plan.append({
             "guid": guid,
             "title": task["summary"],
