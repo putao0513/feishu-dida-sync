@@ -603,12 +603,40 @@ def _extract_guid_from_row(row):
     return None
 
 
+def _infer_business_tags(title, desc=""):
+    """按标题与描述关键词自动识别「业务方」，确保飞书任务自动落入蓝凌或合同中心专线视图。"""
+    text = ("%s %s" % (title or "", desc or "")).lower()
+    tags = []
+    if any(k in text for k in ("蓝凌", "landray", "bpm", "翰林院", "数据订正", "bwgj", "铺源", "fc-001", "fc001", "ba-00", "pd/pc", "系统建设")):
+        tags.append("蓝凌")
+    if any(k in text for k in ("合同中心", "甄零", "茶世纪", "合同类型", "相对方", "srm")):
+        tags.append("合同中心")
+    if "契约锁" in text:
+        tags.extend(["契约锁", "电子签"])
+    if "法大大" in text:
+        tags.extend(["法大大", "电子签"])
+    if "docusign" in text:
+        tags.extend(["docusign", "电子签"])
+    if any(k in text for k in ("电子签", "自动签", "静默签", "印章")):
+        tags.append("电子签")
+    if any(k in text for k in ("workday", "离职")):
+        tags.append("Workday/HR")
+    if any(k in text for k in ("sox", "内控", "审计", "itgc")):
+        tags.append("内控/SOX")
+    seen = []
+    for t in tags:
+        if t not in seen:
+            seen.append(t)
+    return seen
+
+
 def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
     """构建飞书任务→多维表格字段；更新时坚持「多维表格本地优先」，不覆盖人工编辑过的字段。"""
     c = cfg()
     f, d = c["fields"], c["capture"]
     row = existing_row or {}
     existing_status = _as_values(row.get(f["status"]))
+    inferred_biz = _infer_business_tags(task.get("summary"), task.get("description"))
 
     if is_create:
         target_status = "已完成" if task["completed"] else d["default_status"]
@@ -621,6 +649,8 @@ def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
             f["priority"]: d["default_priority"],
             f["record_type"]: d["default_record_type"],
         }
+        if inferred_biz:
+            fields[f["business"]] = inferred_biz
         if task.get("creator_name"):
             fields[f["creator"]] = task["creator_name"]
         if task["url"]:
@@ -643,6 +673,8 @@ def _build_bitable_fields_from_task(task, is_create=True, existing_row=None):
         fields[f["content"]] = task["description"]
     if not _as_values(row.get(f["source"])) and task["source_label"]:
         fields[f["source"]] = task["source_label"]
+    if not _as_values(row.get(f["business"])) and inferred_biz:
+        fields[f["business"]] = inferred_biz
     if not str(row.get(f["creator"]) or "").strip() and task.get("creator_name"):
         fields[f["creator"]] = task["creator_name"]
     if not row.get("_url_link") and task["url"]:

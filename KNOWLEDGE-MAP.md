@@ -184,3 +184,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-12-04 | Antigravity | 提高多维表格本地优先级：阶段 1 更新模式改为仅空值补齐与单向完成推进，绝不覆盖人工改过的标题/描述/截止日期/状态/手工进度 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-10 | Antigravity | 补齐双主线「合同中心项目」记录类型/滴答前缀与收集表（`vewMqJldjg`），配套 `personal-workbench` 统一录入与群聊锚点联动 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-10 | Antigravity | 将「快捷笔记」合并入主表实现真正 1 Base · 1 表：新增 `[笔记] ` 滴答前缀/标签同步进 Notion、晨报自动排除快捷笔记 | `core.py`、`README.md` | 本次更新 |
+| 2026-12-10 | Antigravity | 拆分 `2. 蓝凌专用` / `3. 合同中心专用` 双系统视图，新增 `_infer_business_tags()` 自动识别飞书任务业务方（空值补齐不覆写人工），并归档 4 条重叠旧待办、给收集表补加业务方选项 | `core.py`、`README.md` | 本次更新 |
