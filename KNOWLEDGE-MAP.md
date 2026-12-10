@@ -183,3 +183,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-12-04 | Antigravity | 落地 5 项系统优化：失败私聊告警、滴答已完成反向回写、PRD 摘要/标签透传、多维表格 PRD 阶段自动联动、工作日早 9 点晨报及清理废弃文件 | `core.py`、`sync.py`、`sync.yml`、`digest.yml`、`README.md` | 本次更新 |
 | 2026-12-04 | Antigravity | 提高多维表格本地优先级：阶段 1 更新模式改为仅空值补齐与单向完成推进，绝不覆盖人工改过的标题/描述/截止日期/状态/手工进度 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-10 | Antigravity | 补齐双主线「合同中心项目」记录类型/滴答前缀与收集表（`vewMqJldjg`），配套 `personal-workbench` 统一录入与群聊锚点联动 | `core.py`、`README.md` | 本次更新 |
+| 2026-12-10 | Antigravity | 将「快捷笔记」合并入主表实现真正 1 Base · 1 表：新增 `[笔记] ` 滴答前缀/标签同步进 Notion、晨报自动排除快捷笔记 | `core.py`、`README.md` | 本次更新 |

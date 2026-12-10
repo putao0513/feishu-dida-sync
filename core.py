@@ -54,6 +54,7 @@ _BUILTIN = {
     "project_types": {
         "蓝凌项目": {"prefix": "[蓝凌] ", "tag": "蓝凌项目", "link_label": "PRD/方案"},
         "合同中心项目": {"prefix": "[合同中心] ", "tag": "合同中心项目", "link_label": "PRD/方案"},
+        "快捷笔记": {"prefix": "[笔记] ", "tag": "快捷笔记", "link_label": "参考链接", "is_note": True},
     },
     "sync": {
         "priority_map": {"高优先级": 5, "中优先级": 3, "低优先级": 1},
@@ -1281,7 +1282,7 @@ def build_daily_digest():
                 doubt = (_as_values(row.get(f["prd_doubt"])) or [""])[0]
                 prds.append({"code": code, "title": title, "stage": stage, "prog": prog, "doubt": doubt})
         elif matched_proj:
-            if not is_done:
+            if not matched_proj.get("is_note") and not is_done:
                 first_line = str(row.get(f["content"]) or "").splitlines()[0] if row.get(f["content"]) else ""
                 pri = (_as_values(row.get(f["priority"])) or [""])[0]
                 is_blocked = "🔴" in first_line
