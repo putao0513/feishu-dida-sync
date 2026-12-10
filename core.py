@@ -53,6 +53,7 @@ _BUILTIN = {
     },
     "project_types": {
         "蓝凌项目": {"prefix": "[蓝凌] ", "tag": "蓝凌项目", "link_label": "PRD/方案"},
+        "合同中心项目": {"prefix": "[合同中心] ", "tag": "合同中心项目", "link_label": "PRD/方案"},
     },
     "sync": {
         "priority_map": {"高优先级": 5, "中优先级": 3, "低优先级": 1},
