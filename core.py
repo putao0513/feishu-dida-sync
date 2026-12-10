@@ -12,7 +12,6 @@ STATE = ROOT / "state"
 STATE.mkdir(exist_ok=True)
 MAP_FILE = STATE / "mapping.json"
 TASK_MAP_FILE = STATE / "task_mapping.json"
-BOARD_MAP_FILE = STATE / "board_mapping.json"
 CAPTURED_FILE = STATE / "captured.json"
 
 # ── 所有非敏感配置直接写死在此，无需 config.json ──
@@ -52,20 +51,9 @@ _BUILTIN = {
         "default_priority": "中优先级",
         "default_record_type": "日常待办",
     },
-    "project_boards": [
-        {
-            "key": "landray",
-            "name": "茶姬 & 蓝凌 BPM 项目进度看板",
-            "base_token": "Vp3fbwwY7aJj0qsRi4kc3QVKnRc",
-            "table_id": "tblfVKeNPLct8A5s",
-            "base_url": "https://chagee.feishu.cn/base/Vp3fbwwY7aJj0qsRi4kc3QVKnRc",
-            "record_type": "蓝凌项目",
-            "source_label": "蓝凌看板同步",
-            "title_prefix": "[蓝凌] ",
-            "default_business": "蓝凌",
-            "tag": "蓝凌项目",
-        },
-    ],
+    "project_types": {
+        "蓝凌项目": {"prefix": "[蓝凌] ", "tag": "蓝凌项目", "link_label": "PRD/方案"},
+    },
     "sync": {
         "priority_map": {"高优先级": 5, "中优先级": 3, "低优先级": 1},
         "project_id": "",       # ← 填你的滴答清单项目 ID
@@ -363,366 +351,6 @@ def feishu_list():
             break
         page_token = data["page_token"]
     return records
-
-
-def feishu_list_board(base_token, table_id, url_field=None):
-    """只读拉取外部协作项目看板（如蓝凌项目进度总表）；云端走 tenant_access_token，本机无 App 凭据时回退 lark-cli。"""
-    c = cfg()
-    f = c.get("feishu") or {}
-    if not (f.get("app_id") and f.get("app_secret")) and shutil.which("lark-cli"):
-        manifest = lark([
-            "+record-list",
-            "--base-token", base_token,
-            "--table-id", table_id,
-            "--format", "ndjson",
-        ])
-        rec_file = Path(manifest["record_file"])
-        man_file = Path(manifest.get("manifest_file") or "")
-        records = []
-        try:
-            if rec_file.exists():
-                for line in rec_file.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    item = json.loads(line)
-                    row = {"record_id": item["record_id"]}
-                    fields = item.get("fields") or item
-                    for k, v in fields.items():
-                        if k == "record_id":
-                            continue
-                        row[k] = _normalize_field(v)
-                        if url_field and k == url_field:
-                            row["_url_link"] = _extract_url_link(v)
-                    records.append(row)
-        finally:
-            for p in (rec_file, man_file):
-                try:
-                    if p and p.exists():
-                        p.unlink()
-                except Exception:
-                    pass
-        return records, "cli"
-
-    records, page_token = [], ""
-    while True:
-        path = "/bitable/v1/apps/%s/tables/%s/records/search?page_size=500" % (base_token, table_id)
-        if page_token:
-            path += "&page_token=" + page_token
-        data = _feishu_api("POST", path, {"automatic_fields": False})
-        for item in data.get("items", []):
-            row = {"record_id": item["record_id"]}
-            for k, v in item.get("fields", {}).items():
-                row[k] = _normalize_field(v)
-                if url_field and k == url_field:
-                    row["_url_link"] = _extract_url_link(v)
-            records.append(row)
-        if not data.get("has_more") or not data.get("page_token"):
-            break
-        page_token = data["page_token"]
-    return records, "api"
-
-
-def _board_first_text(row, key):
-    vals = _as_values(row.get(key))
-    return str(vals[0]).strip() if vals else ""
-
-
-def _format_date_ymd(ms):
-    import datetime
-    if not ms:
-        return ""
-    tz = datetime.timezone(datetime.timedelta(hours=8))
-    return datetime.datetime.fromtimestamp(ms / 1000, tz).strftime("%Y-%m-%d")
-
-
-def _pick_board_due_ms(row):
-    """在 UAT / 上线 / 验收三个日期中，优先取 >= 今日的最近里程碑；若均已过则取最晚非空日。"""
-    import datetime
-    tz = datetime.timezone(datetime.timedelta(hours=8))
-    today_start_ms = int(
-        datetime.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
-    )
-    candidates = []
-    for key in ("预计 UAT 就绪日", "预计/实际上线日", "预计/实际验收日"):
-        ms = _parse_task_time_ms(row.get(key))
-        if ms:
-            candidates.append(ms)
-    if not candidates:
-        return None
-    upcoming = [m for m in candidates if m >= today_start_ms]
-    return min(upcoming) if upcoming else max(candidates)
-
-
-def _map_board_priority(pri_text):
-    if pri_text.startswith(("P0", "P1")):
-        return "高优先级"
-    if pri_text.startswith("P3"):
-        return "低优先级"
-    return "中优先级"
-
-
-def _map_board_status(stage_text):
-    if "已验收闭环" in stage_text or stage_text.startswith("⑩"):
-        return "已完成"
-    if any(stage_text.startswith(p) for p in ("①", "②", "③")):
-        return "待办"
-    return "进行中"
-
-
-def _build_bitable_fields_from_board_row(board, src_row):
-    """将外部项目看板记录映射为个人工作台「待办任务」字段（对外看板为单向权威源）。"""
-    c = cfg()
-    f = c["fields"]
-    title = str(src_row.get("项目/需求名称") or "").strip()
-    line = _board_first_text(src_row, "所属条线")
-    pri_raw = _board_first_text(src_row, "优先级")
-    stage = _board_first_text(src_row, "当前阶段")
-    health = _board_first_text(src_row, "健康状态")
-    wait_for = _board_first_text(src_row, "当前等待方")
-    blocker = str(src_row.get("当前卡点 / 下一步动作") or "").strip()
-    biz_owner = str(src_row.get("业务负责人") or "").strip()
-    vendor_owner = str(src_row.get("蓝凌负责人") or src_row.get("甄零/厂商负责人") or "").strip()
-    mandays = src_row.get("报价人天")
-    quote_status = _board_first_text(src_row, "报价确认状态")
-    cost_owner = _board_first_text(src_row, "费用归属 / 合同")
-    source_chat = str(src_row.get("关联群聊/来源") or "").strip()
-    prd_url = src_row.get("_url_link") or _extract_url_link(src_row.get("PRD / 方案链接"))
-    uat_ms = _parse_task_time_ms(src_row.get("预计 UAT 就绪日"))
-    go_ms = _parse_task_time_ms(src_row.get("预计/实际上线日"))
-    acc_ms = _parse_task_time_ms(src_row.get("预计/实际验收日"))
-    due_ms = _pick_board_due_ms(src_row)
-    upd_ms = _parse_task_time_ms(src_row.get("最后更新时间"))
-
-    # 顶部高密度摘要行（同步到滴答 -> Notion 后直接一屏可读）
-    head_parts = [p for p in (stage, health, ("等待方：%s" % wait_for) if wait_for else "") if p]
-    if mandays not in (None, ""):
-        md_txt = "%s人天" % mandays
-        if quote_status:
-            md_txt += "（%s）" % quote_status
-        head_parts.append(md_txt)
-    elif quote_status:
-        head_parts.append("报价：%s" % quote_status)
-    if line:
-        head_parts.append("条线：%s" % line)
-
-    desc_lines = []
-    if head_parts:
-        desc_lines.append("📌 " + " | ".join(head_parts))
-    if blocker:
-        desc_lines.append("卡点与下一步：" + blocker)
-    schedule_parts = []
-    if uat_ms:
-        schedule_parts.append("UAT " + _format_date_ymd(uat_ms))
-    if go_ms:
-        schedule_parts.append("上线 " + _format_date_ymd(go_ms))
-    if acc_ms:
-        schedule_parts.append("验收 " + _format_date_ymd(acc_ms))
-    if schedule_parts:
-        desc_lines.append("排期：" + " · ".join(schedule_parts))
-    owner_parts = []
-    if biz_owner:
-        owner_parts.append("业务 " + biz_owner)
-    if vendor_owner:
-        owner_parts.append("厂商 " + vendor_owner)
-    if cost_owner:
-        owner_parts.append("费用 " + cost_owner)
-    if owner_parts:
-        desc_lines.append("对接：" + " | ".join(owner_parts))
-    if source_chat:
-        desc_lines.append("关联群聊：" + source_chat)
-    if prd_url:
-        desc_lines.append("PRD/方案：" + prd_url)
-
-    src_url = "%s?table=%s&record_id=%s" % (board["base_url"], board["table_id"], src_row["record_id"])
-    target_status = _map_board_status(stage)
-    creator_parts = [p for p in (
-        ("业务:" + biz_owner) if biz_owner else "",
-        ("厂商:" + vendor_owner) if vendor_owner else "",
-    ) if p]
-    prog_time = _format_date_ymd(upd_ms) or time.strftime("%Y-%m-%d")
-    progress_line = "[%s] %s｜%s｜等:%s｜%s" % (
-        prog_time, stage or "-", health or "-", wait_for or "-", blocker[:120]
-    )
-
-    fields = {
-        f["title"]: title,
-        f["content"]: "\n".join(desc_lines),
-        f["status"]: target_status,
-        f["disposition"]: "有效",
-        f["priority"]: _map_board_priority(pri_raw),
-        f["record_type"]: board["record_type"],
-        f["source"]: board["source_label"],
-        f["business"]: [board["default_business"]],
-        f["url"]: {"link": src_url, "text": "打开" + board["record_type"] + "看板"},
-        f["progress"]: progress_line,
-    }
-    if creator_parts:
-        fields[f["creator"]] = " / ".join(creator_parts)[:100]
-    if due_ms is not None:
-        fields[f["due"]] = due_ms
-    if target_status == "已完成" and (acc_ms or upd_ms):
-        fields[f["completed_at"]] = acc_ms or upd_ms
-    return fields
-
-
-def _board_row_hash(board, src_row, target_fields):
-    raw = json.dumps({
-        "board": board["key"],
-        "src_id": src_row["record_id"],
-        "fields": target_fields,
-    }, ensure_ascii=False, sort_keys=True)
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
-
-
-def _extract_board_src_id_from_row(row):
-    import re
-    u = row.get("_url_link") or ""
-    m = re.search(r"[?&]record_id=(rec[a-zA-Z0-9]+)", u)
-    return m.group(1) if m else ""
-
-
-def sync_project_boards_to_bitable(run=False, limit=0):
-    """阶段 1B：将独立协作的项目看板（如蓝凌 BPM 看板）单向幂等汇聚到个人工作台「待办任务」。"""
-    c = cfg()
-    f = c.get("feishu") or {}
-    boards = c.get("project_boards") or []
-    if not boards:
-        return {
-            "stage": "project_boards_to_bitable",
-            "skipped_stage": True,
-            "reason": "未配置 project_boards",
-            "source_mode": "bitable",
-            "dry_run": True,
-            "scanned": 0,
-            "blank_skipped": 0,
-            "counts": {"create": 0, "update": 0, "archive": 0, "skip": 0},
-            "plan": [],
-            "executed": [],
-            "errors": [],
-        }
-
-    wb_rows = feishu_list()
-    wb_by_id = {r["record_id"]: r for r in wb_rows}
-    wb_by_src = {}
-    for r in wb_rows:
-        sid = _extract_board_src_id_from_row(r)
-        if sid:
-            wb_by_src[sid] = r
-
-    mapping = _read(BOARD_MAP_FILE, {})
-    plan, blank, errors = [], [], []
-    scanned = 0
-    source_modes = set()
-    active_keys = set()
-
-    for board in boards:
-        try:
-            src_rows, mode = feishu_list_board(board["base_token"], board["table_id"], url_field="PRD / 方案链接")
-            source_modes.add(mode)
-        except Exception as e:
-            errors.append({"record_id": board["key"], "error": _notify_error_text(e)})
-            continue
-
-        for src_row in src_rows:
-            scanned += 1
-            src_id = src_row["record_id"]
-            title = str(src_row.get("项目/需求名称") or "").strip()
-            if not title:
-                blank.append(src_id)
-                continue
-            mkey = "%s:%s" % (board["key"], src_id)
-            active_keys.add(mkey)
-            fields = _build_bitable_fields_from_board_row(board, src_row)
-            h = _board_row_hash(board, src_row, fields)
-
-            mapped = mapping.get(mkey) or {}
-            target_rid = mapped.get("record_id")
-            if target_rid and target_rid not in wb_by_id:
-                target_rid = None
-            if not target_rid and src_id in wb_by_src:
-                target_rid = wb_by_src[src_id]["record_id"]
-
-            if target_rid and mapped.get("record_id") == target_rid and mapped.get("hash") == h:
-                action = "skip"
-            elif target_rid:
-                action = "update"
-            else:
-                action = "create"
-
-            plan.append({
-                "key": mkey,
-                "board": board["key"],
-                "src_record_id": src_id,
-                "record_id": target_rid,
-                "title": board["title_prefix"] + title,
-                "action": action,
-                "hash": h,
-                "fields": fields,
-            })
-
-    # 源看板中已删除的记录：将个人工作台对应行标记为「已存档」（由阶段 2 自动清理滴答任务）
-    if not errors:
-        for mkey, mapped in list(mapping.items()):
-            if mkey not in active_keys:
-                target_rid = mapped.get("record_id")
-                if target_rid and target_rid in wb_by_id:
-                    wb_row = wb_by_id[target_rid]
-                    if "已存档" not in _as_values(wb_row.get(c["fields"]["disposition"])):
-                        plan.append({
-                            "key": mkey,
-                            "board": mkey.split(":", 1)[0],
-                            "src_record_id": mkey.split(":", 1)[-1],
-                            "record_id": target_rid,
-                            "title": str(wb_row.get(c["fields"]["title"]) or "(archived)"),
-                            "action": "archive",
-                            "hash": None,
-                            "fields": {c["fields"]["disposition"]: "已存档"},
-                        })
-
-    can_write_bitable = bool(f.get("app_id") and f.get("app_secret"))
-    dry = (not run) or c["dry_run"] or (not can_write_bitable)
-    executed = []
-    exec_plan = plan[:limit] if limit and limit > 0 else plan
-    if not dry:
-        for item in exec_plan:
-            if item["action"] == "skip":
-                continue
-            try:
-                if item["action"] == "create":
-                    rid = feishu_bitable_create(item["fields"])
-                else:
-                    rid = item["record_id"]
-                    feishu_bitable_update(rid, item["fields"])
-                if item["action"] == "archive":
-                    mapping.pop(item["key"], None)
-                else:
-                    mapping[item["key"]] = {
-                        "record_id": rid,
-                        "hash": item["hash"],
-                        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                executed.append({"key": item["key"], "record_id": rid, "action": item["action"]})
-            except Exception as e:
-                errors.append({"record_id": item["key"], "error": _notify_error_text(e)})
-        _write(BOARD_MAP_FILE, mapping)
-
-    return {
-        "stage": "project_boards_to_bitable",
-        "skipped_stage": False,
-        "source_mode": ",".join(sorted(source_modes)) or "bitable",
-        "dry_run": dry,
-        "scanned": scanned,
-        "blank_skipped": len(blank),
-        "counts": {a: sum(1 for x in plan if x["action"] == a) for a in ("create", "update", "archive", "skip")},
-        "blockers": [b for b, ok in (
-            ("FEISHU_APP_ID/SECRET", can_write_bitable),
-            ("config.dry_run=false", not c["dry_run"]),
-        ) if not ok],
-        "plan": plan,
-        "executed": executed,
-        "errors": errors,
-    }
 
 
 # ── 阶段 1：飞书原生任务 → 飞书多维表格「待办任务」 ──
@@ -1230,7 +858,7 @@ def _hash(row):
         f["disposition"], f["source"], f["record_type"], f["business"],
         f["prd_stage"], f["prd_version"], f["prd_doubt"], f["prd_progress"],
     )
-    raw = json.dumps([*[row.get(k) for k in keys], row.get("_url_link")], ensure_ascii=False, sort_keys=True)
+    raw = json.dumps(["v2_no_feishu_ref", *[row.get(k) for k in keys], row.get("_url_link")], ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -1261,17 +889,16 @@ def build_task(row, task_id=None):
     title = (row.get(f["title"]) or "").strip() or "(untitled)"
     record_types = _as_values(row.get(f["record_type"]))
     source_values = _as_values(row.get(f["source"]))
-    boards = c.get("project_boards") or []
-    matched_board = next((b for b in boards if b["record_type"] in record_types), None)
+    ptypes = c.get("project_types") or {}
+    matched_proj = next((ptypes[rt] for rt in record_types if rt in ptypes), None)
     is_prd = "PRD 管理" in record_types
     if is_prd and not title.startswith("[PRD]"):
         title = "[PRD] " + title
-    elif matched_board and not title.startswith(matched_board["title_prefix"].strip()):
-        title = matched_board["title_prefix"] + title
-    elif (not is_prd) and (not matched_board) and any(str(value).startswith("飞书") for value in source_values) and not title.startswith("[飞书任务]"):
+    elif matched_proj and not title.startswith(matched_proj["prefix"].strip()):
+        title = matched_proj["prefix"] + title
+    elif (not is_prd) and (not matched_proj) and any(str(value).startswith("飞书") for value in source_values) and not title.startswith("[飞书任务]"):
         title = "[飞书任务] " + title
     desc = row.get(f["content"]) or ""
-    ref = "[feishu] %s?table=%s  record_id=%s" % (c["base_url"], c["table_id"], row["record_id"])
     direct_url = row.get("_url_link") or ""
     pieces = []
     if is_prd:
@@ -1291,9 +918,8 @@ def build_task(row, task_id=None):
     if desc:
         pieces.append(desc)
     if direct_url:
-        link_label = "PRD 文档" if is_prd else ((matched_board["record_type"] + "看板") if matched_board else "飞书任务")
+        link_label = "PRD 文档" if is_prd else (matched_proj["link_label"] if matched_proj else "飞书任务")
         pieces.append("%s：%s" % (link_label, direct_url))
-    pieces.append(ref)
     desc = "\n\n".join(pieces)
     pri = row.get(f["priority"]) or []
     if isinstance(pri, str):
@@ -1301,8 +927,8 @@ def build_task(row, task_id=None):
     tags = []
     if is_prd:
         tags.append("PRD")
-    if matched_board and matched_board.get("tag"):
-        bt = _clean_tag(matched_board["tag"])
+    if matched_proj and matched_proj.get("tag"):
+        bt = _clean_tag(matched_proj["tag"])
         if bt and bt not in tags:
             tags.append(bt)
     for biz in _as_values(row.get(f["business"])):
@@ -1367,16 +993,12 @@ def _sync_dida_completions_to_bitable(rows, mapping, run=False):
     if not token_ok or not pid or not mapping:
         return result
 
-    board_record_types = {b["record_type"] for b in (c.get("project_boards") or [])}
     candidates = []
     for row in rows:
         rid = row["record_id"]
         if "有效" not in _as_values(row.get(f["disposition"])):
             continue
         if "已完成" in _as_values(row.get(f["status"])):
-            continue
-        # 外部项目看板（如蓝凌项目）由源看板单向权威驱动，不做滴答反向回写完成，避免与源看板震荡
-        if any(rt in board_record_types for rt in _as_values(row.get(f["record_type"]))):
             continue
         tid = (mapping.get(rid) or {}).get("taskId")
         if tid:
@@ -1543,9 +1165,8 @@ def _send_feishu_dm(message):
 def notify_feishu_success(result, run_url="", force=False):
     """Send a best-effort Feishu DM after a clean sync; notification errors never fail sync."""
     stage1 = result.get("tasks_to_bitable") or {}
-    stage1b = result.get("boards_to_bitable") or {}
     stage2 = result.get("bitable_to_dida") or {}
-    stages = [stage1, stage1b, stage2]
+    stages = [stage1, stage2]
     errors = [e for stage in stages for e in (stage.get("errors") or [])]
     if errors:
         return {"notified": False, "reason": "sync_errors"}
@@ -1555,17 +1176,12 @@ def notify_feishu_success(result, run_url="", force=False):
         return {"notified": False, "reason": "no_changes"}
 
     count1 = stage1.get("counts") or {}
-    count1b = stage1b.get("counts") or {}
     count2 = stage2.get("counts") or {}
     lines = [
         "✅ 飞书工作台同步完成",
         "飞书任务 → 个人工作台：扫描 %s 条，新增 %s / 更新 %s / 跳过 %s" % (
             stage1.get("scanned", 0), count1.get("create", 0), count1.get("update", 0), count1.get("skip", 0)),
     ]
-    if stage1b and not stage1b.get("skipped_stage"):
-        lines.append("项目看板 → 个人工作台：扫描 %s 条，新增 %s / 更新 %s / 归档 %s / 跳过 %s" % (
-            stage1b.get("scanned", 0), count1b.get("create", 0), count1b.get("update", 0),
-            count1b.get("archive", 0), count1b.get("skip", 0)))
     plans = {item.get("guid"): item for item in (stage1.get("plan") or []) if item.get("guid")}
     titles = []
     for item in stage1.get("executed") or []:
@@ -1576,16 +1192,6 @@ def notify_feishu_success(result, run_url="", force=False):
         if title and title not in titles:
             titles.append(title)
         if len(titles) >= 8:
-            break
-    board_plans = {item.get("key"): item for item in (stage1b.get("plan") or []) if item.get("key")}
-    for item in stage1b.get("executed") or []:
-        if item.get("action") not in ("create", "update", "archive"):
-            continue
-        planned = board_plans.get(item.get("key")) or {}
-        title = str(planned.get("title") or "").replace("\r", " ").replace("\n", " ").strip()
-        if title and title not in titles:
-            titles.append(title)
-        if len(titles) >= 10:
             break
     if titles:
         lines.extend("- " + title for title in titles)
@@ -1609,8 +1215,7 @@ def notify_feishu_failure(result=None, error_text="", run_url=""):
     if error_text:
         err_lines.append("运行时异常：" + _notify_error_text(error_text))
     for label, key in (
-        ("阶段 1A（飞书任务→个人工作台）", "tasks_to_bitable"),
-        ("阶段 1B（项目看板→个人工作台）", "boards_to_bitable"),
+        ("阶段 1（飞书任务→个人工作台）", "tasks_to_bitable"),
         ("阶段 2（个人工作台↔滴答）", "bitable_to_dida"),
     ):
         st = result.get(key) or {}
@@ -1640,7 +1245,7 @@ def notify_feishu_failure(result=None, error_text="", run_url=""):
 
 
 def build_daily_digest():
-    """生成工作日 10:00 飞书私聊简报：逾期/今日到期、蓝凌项目、PRD 进展与卡点、日常待办统计。"""
+    """生成工作日 10:00 飞书私聊简报：逾期/今日到期、项目推进（蓝凌等）、PRD 进展与日常待办统计。"""
     import datetime
     c = cfg()
     f = c["fields"]
@@ -1649,10 +1254,9 @@ def build_daily_digest():
     now = datetime.datetime.now(tz)
     today = now.date()
     week_ago = now - datetime.timedelta(days=7)
-    boards = c.get("project_boards") or []
-    board_by_type = {b["record_type"]: b for b in boards}
+    ptypes = c.get("project_types") or {}
 
-    overdue, due_today, prds, board_items = [], [], [], []
+    overdue, due_today, prds, proj_items = [], [], [], []
     todo_cnt = doing_cnt = done_week_cnt = 0
     done_durations = []
 
@@ -1666,7 +1270,7 @@ def build_daily_digest():
         status_vals = _as_values(row.get(f["status"]))
         is_done = "已完成" in status_vals
         is_prd = "PRD 管理" in rtypes
-        matched_board = next((board_by_type[rt] for rt in rtypes if rt in board_by_type), None)
+        matched_proj = next((ptypes[rt] for rt in rtypes if rt in ptypes), None)
 
         if is_prd:
             stage = (_as_values(row.get(f["prd_stage"])) or ["未填"])[0]
@@ -1675,13 +1279,13 @@ def build_daily_digest():
                 prog = str(row.get(f["prd_progress"]) or "").strip()
                 doubt = (_as_values(row.get(f["prd_doubt"])) or [""])[0]
                 prds.append({"code": code, "title": title, "stage": stage, "prog": prog, "doubt": doubt})
-        elif matched_board:
+        elif matched_proj:
             if not is_done:
                 first_line = str(row.get(f["content"]) or "").splitlines()[0] if row.get(f["content"]) else ""
                 pri = (_as_values(row.get(f["priority"])) or [""])[0]
                 is_blocked = "🔴" in first_line
-                board_items.append({
-                    "prefix": matched_board["title_prefix"],
+                proj_items.append({
+                    "prefix": matched_proj["prefix"],
                     "title": title,
                     "summary": first_line.replace("📌 ", "").strip(),
                     "priority": pri,
@@ -1704,15 +1308,15 @@ def build_daily_digest():
             due_ms = _parse_task_time_ms(row.get(f["due"]))
             if due_ms:
                 due_date = datetime.datetime.fromtimestamp(due_ms / 1000, tz).date()
-                prefix = "[PRD] " if is_prd else (matched_board["title_prefix"] if matched_board else "")
+                prefix = "[PRD] " if is_prd else (matched_proj["prefix"] if matched_proj else "")
                 if due_date < today:
                     overdue.append(((today - due_date).days, prefix + title))
                 elif due_date == today:
                     due_today.append(prefix + title)
 
     overdue.sort(key=lambda x: -x[0])
-    board_items.sort(key=lambda x: (0 if x["blocked"] else 1, 0 if x["priority"] == "高优先级" else 1))
-    lines = ["☀️ 工作日待办、蓝凌项目与 PRD 晨报（%s）" % today.strftime("%Y-%m-%d")]
+    proj_items.sort(key=lambda x: (0 if x["blocked"] else 1, 0 if x["priority"] == "高优先级" else 1))
+    lines = ["☀️ 工作日待办、项目与 PRD 晨报（%s）" % today.strftime("%Y-%m-%d")]
 
     if overdue or due_today:
         lines.append("\n🔴 逾期 / 今日到期（共 %d 项）：" % (len(overdue) + len(due_today)))
@@ -1723,12 +1327,12 @@ def build_daily_digest():
     else:
         lines.append("\n🟢 逾期 / 今日到期：无")
 
-    if board_items:
-        blocked_cnt = sum(1 for x in board_items if x["blocked"])
-        lines.append("\n🔷 外部协同项目推进中（共 %d 项%s）：" % (
-            len(board_items), ("，🔴阻塞 %d" % blocked_cnt) if blocked_cnt else ""
+    if proj_items:
+        blocked_cnt = sum(1 for x in proj_items if x["blocked"])
+        lines.append("\n🔷 项目推进中（共 %d 项%s）：" % (
+            len(proj_items), ("，🔴阻塞 %d" % blocked_cnt) if blocked_cnt else ""
         ))
-        for b in board_items[:8]:
+        for b in proj_items[:8]:
             lines.append("- %s%s｜%s" % (b["prefix"], b["title"], b["summary"][:60]))
 
     lines.append("\n📘 PRD 推进中（%d 项）：" % len(prds))
@@ -1749,7 +1353,7 @@ def build_daily_digest():
         "date": today.isoformat(),
         "overdue_count": len(overdue),
         "due_today_count": len(due_today),
-        "board_count": len(board_items),
+        "project_count": len(proj_items),
         "prd_count": len(prds),
         "todo_count": todo_cnt,
         "doing_count": doing_cnt,

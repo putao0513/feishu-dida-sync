@@ -20,20 +20,22 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 
 | 维度 | 说明 |
 |------|------|
-| **数据流** | 阶段 1A：飞书原生任务 → 个人工作台「待办任务」；阶段 1B：外部项目看板（如蓝凌 BPM 看板）→ 个人工作台「待办任务」；阶段 2：个人工作台 ↔ 滴答清单（含日常待办完成反向回写） |
+| **数据流** | 单一数据入口：飞书原生任务（阶段 1）→ 个人工作台「待办任务」（统管日常待办 + 蓝凌项目 + PRD）↔ 滴答清单 `🍵CHAGEE`（→ Notion） |
 | **运行方式** | GitHub Actions 每小时定时执行（`cron: 0 * * * *` UTC），手动触发后强制发送成功通知 |
 | **仓库地址** | `https://github.com/putao0513/feishu-dida-sync` |
-| **幂等机制** | `state/task_mapping.json`（飞书任务 GUID ↔ record_id）+ `state/board_mapping.json`（外部看板记录 ↔ record_id）+ `state/mapping.json`（record_id ↔ 滴答 taskId） |
+| **幂等机制** | `state/task_mapping.json`（飞书任务 GUID ↔ record_id）+ `state/mapping.json`（record_id ↔ 滴答 taskId） |
 
 ## 架构
 
 ```
-飞书原生任务 ──(阶段 1A / user token)──┐
-                                        ├──→ 飞书个人工作台「待办任务」──(阶段 2)──→ 滴答清单 🍵CHAGEE (→ Notion)
-蓝凌项目看板 ──(阶段 1B / 只读 app)────┘
-                                                       ↑
-                                                 GitHub Actions
-                                        每小时触发 + 自动滚动 refresh_token + 成功通知/晨报
+飞书原生任务 ──(阶段 1 / user token)──→ 飞书个人工作台「待办任务」（唯一数据入口：日常待办 + 蓝凌项目 + PRD）
+                                                        │
+                                                 (阶段 2 / 双向完成)
+                                                        ▼
+                                            滴答清单 🍵CHAGEE (→ Notion)
+                                                        ↑
+                                                  GitHub Actions
+                                         每小时触发 + 自动滚动 refresh_token + 晨报
 ```
 
 ### 核心组件
@@ -41,7 +43,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | 文件 | 职责 | 关键点 |
 |------|------|--------|
 | `core.py` | 双阶段核心引擎：飞书任务拉取、多维表格写入、滴答 API、幂等 | 所有非敏感配置已硬编码在 `_BUILTIN` |
-| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --boards-only --dida-only --digest --source auto\|api\|cli --notify\|--notify-always]` | `--boards-only` 预演/运行外部项目看板汇聚；`--notify` 变更通知+异常告警；`--digest --run` 发送工作日晨报 |
+| `sync.py` | CLI 入口：`python sync.py [--run --json --limit N --tasks-only --dida-only --digest --source auto\|api\|cli --notify\|--notify-always]` | `--notify` 变更通知+异常告警；`--digest --run` 发送工作日晨报 |
 | `feishu_oauth.py` | 飞书用户 OAuth2 授权与 `refresh_token` 滚动刷新 | `python feishu_oauth.py auth` / `refresh` / `status` |
 | `oauth.py` | 滴答 OAuth2 授权、token 刷新、列清单 | `python oauth.py auth` / `status` |
 | `.github/workflows/sync.yml` | GitHub Actions 每小时双阶段同步与异常告警 | 每小时 cron + 手动触发 + 自动轮换 Secret + 失败兜底告警 |
@@ -75,16 +77,9 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 | `完成时间` (`fldx5FSRg3`) | 对应飞书 `completed_at`；未完成任务留空 | 统计任务完成时间 |
 | `处理耗时(天)` (`fldfvKBHAg`) | `ROUND(DAYS([完成时间],[任务创建时间]),1)`；任一时间为空时返回空 | 完成任务处理时长，单位天 |
 | `任务统计` (`vewbVR1H3q`) | 表格视图，按 `来源`、`状态` 分组 | 按来源和状态查看任务数量 |
-| `记录类型` (`flddxgQg9V`) | 单选：`日常待办` / `PRD 管理` / `蓝凌项目` | 单表区分日常待办、PRD 与外部协同项目 |
-| `来源` (`fldsmfhu5z`) | 含 `蓝凌看板同步` 选项 | 标识外部看板汇聚来源 |
-| `蓝凌项目总览` (`vewodQ07wm`) | 筛选 `记录类型=蓝凌项目` 且 `处置状态=有效`，按优先级升序 | 个人工作台内独立查看蓝凌 12 项在管项目，不污染日常待办 |
-| `PRD 编号` / `PRD 阶段` / `版本` / `存疑点状态` / `进度%` | 5 个精简 PRD 字段（日常视图隐藏，`进度%` 仅对 PRD 行计算） | 承接原「PRD 管理台」核心管理能力 |
-
-### 阶段 1B：外部项目看板（蓝凌 BPM）→ 个人工作台「待办任务」
-
-1. **物理隔离 + 单向汇聚**：对外协同的「茶姬 & 蓝凌 BPM 项目进度看板」（`Vp3fbwwY7aJj0qsRi4kc3QVKnRc`）保持独立 Base，避免外部厂商接触个人私人工作台；云端自建应用以最小权限（`view` 只读协作者）每小时拉取一次，按 `state/board_mapping.json` 幂等汇聚到个人工作台（`记录类型=蓝凌项目`、`来源=蓝凌看板同步`）。
-2. **字段与里程碑映射**：`项目/需求名称` → `任务名称`；`P0/P1` → `高优先级`、`P2` → `中优先级`、`P3` → `低优先级`；`⑩ 已验收闭环` → `已完成`、`①~③` → `待办`、`④~⑨` → `进行中`；`截止日期` 自动选取 UAT/上线/验收中最近的未过期里程碑；`任务描述` 拼装阶段、健康状态、等待方、报价人天、卡点、对接人、关联群聊与 PRD 链接。
-3. **防震荡保护与未来复用**：滴答完成反向回写自动跳过 `蓝凌项目`（始终以蓝凌源看板为准）；源看板删除行时自动将个人工作台对应记录标为 `已存档` 并清理滴答任务；`_BUILTIN["project_boards"]` 为列表结构，未来接入「合同中心（甄零）」看板只需追加一项配置即可复用。
+| `记录类型` (`flddxgQg9V`) | 单选：`日常待办` / `PRD 管理` / `蓝凌项目` | 单表作为唯一数据入口，统一管理日常、项目与 PRD |
+| 极简 4 视图 | `1. 日常待办` (`vewt7WSL6I`) · `2. 项目推进` (`vewodQ07wm`) · `3. PRD 推进` (`vewVUyOSZS`) · `4. 归档与历史` (`vewElLwHd3`) | 2026-12-10 从 11 个视图精简至 4 个核心视图（原独立蓝凌看板已合并归档） |
+| `PRD 编号` / `PRD 阶段` / `版本` / `存疑点状态` / `进度%` | 5 个精简 PRD 字段（日常与项目视图隐藏，`进度%` 仅对 PRD 行计算） | 承接原「PRD 管理台」核心管理能力 |
 | `PRD 总览` (`vewVUyOSZS`) / `PRD 进度看板` (`vewIQzywkt`) | 筛选 `记录类型=PRD 管理` 且 `处置状态=有效`；看板按 `PRD 阶段` 分组 | 与 `任务列表`（仅看 `日常待办`）视图隔离 |
 
 ### 阶段 2：飞书多维表格 ↔ 滴答同步逻辑（含完成反向回写）
@@ -115,7 +110,7 @@ tags: [架构, 同步, 飞书, 飞书任务, 滴答清单, GitHub-Actions]
 |----------|----------|------|
 | 任务名称 | title | 必填，空则跳过；`PRD 管理` 加 `[PRD] `、`蓝凌项目` 加 `[蓝凌] `、飞书来源日常任务加 `[飞书任务] ` 前缀 |
 | 任务描述 | content | PRD 顶部拼接阶段/版本/存疑摘要；蓝凌项目正文直接透传阶段/健康状态/等待方/人天/卡点/排期/群聊与看板链接，供滴答→Notion 完整沉淀 |
-| 超链接 | content 中 | PRD 附加 `PRD 文档：<url>`，蓝凌项目附加 `蓝凌项目看板：<url>`，其余附加 `飞书任务：<url>`，并附记录引用 |
+| 超链接 | content 中 | 仅当填写了真实链接时附加（PRD：`PRD 文档：<url>`，蓝凌：`PRD/方案：<url>`，其余：`飞书任务：<url>`）；已移除冗余 `[feishu]` 尾部引用 |
 | 业务方 / 记录类型 | tags | PRD 写 `PRD`、蓝凌项目写 `蓝凌项目`，并合并 `业务方` 标签 |
 | 截止日期 | dueDate | `normalize_due()` 去毫秒，转 UTC |
 | 任务创建时间、完成时间、进度更新 | 不同步 | 统计与评论留在多维表格，避免滴答正文冗杂 |

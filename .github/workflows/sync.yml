@@ -58,7 +58,7 @@ jobs:
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-          git add -f state/mapping.json state/task_mapping.json state/board_mapping.json 2>/dev/null || true
+          git add -f state/mapping.json state/task_mapping.json 2>/dev/null || true
           git diff --cached --quiet || git commit -m "Auto: update sync mappings [skip ci]"
           git push
         if: always()
