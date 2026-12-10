@@ -4,7 +4,7 @@ title: feishu-dida-sync 知识索引
 
 status: candidate
 
-updated: 2026-12-04
+updated: 2026-12-10
 
 source: 本仓库实现与 GitHub Actions 实测记录
 
@@ -152,6 +152,7 @@ tags: [索引, 知识图谱, 跨agent共享]
 
 
 | 12-03 | 统计公式与统计视图 | 处理耗时(天) 使用 ROUND(DAYS([完成时间],[任务创建时间]),1)；任务统计按来源和状态分组 | 字段读回及 27 条已完成记录抽样：有完整时间的样本计算为 21 天 | verified |
+| 12-10 | 蓝凌看板物理隔离 + 阶段 1B 单向汇聚 | 对外协同看板 `Vp3fbwwY7aJj0qsRi4kc3QVKnRc` 与个人工作台保持双 Base 物理隔离；给自建应用授 `view` 只读协作者后，由 `sync_project_boards_to_bitable()` 单向汇聚至个人工作台（`记录类型=蓝凌项目` / `vewodQ07wm`）再统一同步滴答 `[蓝凌]`（→ Notion）与晨报；滴答完成回写跳过外部看板行防震荡 | 本地 `sync.py --boards-only` 预演 12 条 + 滴答字段抽检通过（待 Actions 实测升 verified） | candidate |
 ## 变更记录（append-only）
 
 
@@ -181,3 +182,4 @@ tags: [索引, 知识图谱, 跨agent共享]
 | 2026-12-04 | Antigravity | 合并原「PRD 管理台」至主表，新增 `记录类型` 与 5 个精简 PRD 字段及视图；`core.py` 适配 `记录类型` 默认值与 `[PRD] ` 滴答前缀 | `core.py`、`README.md` | 本次更新 |
 | 2026-12-04 | Antigravity | 落地 5 项系统优化：失败私聊告警、滴答已完成反向回写、PRD 摘要/标签透传、多维表格 PRD 阶段自动联动、工作日早 9 点晨报及清理废弃文件 | `core.py`、`sync.py`、`sync.yml`、`digest.yml`、`README.md` | 本次更新 |
 | 2026-12-04 | Antigravity | 提高多维表格本地优先级：阶段 1 更新模式改为仅空值补齐与单向完成推进，绝不覆盖人工改过的标题/描述/截止日期/状态/手工进度 | `core.py`、`README.md` | 本次更新 |
+| 2026-12-10 | Antigravity | 新增阶段 1B「蓝凌项目看板 → 个人工作台 → 滴答（→ Notion）」单向汇聚（`state/board_mapping.json`、`[蓝凌] ` 前缀与标签、晨报新增外部协同项目段、跳过反向回写防震荡），个人工作台新增 `蓝凌项目`/`蓝凌看板同步` 选项与 `蓝凌项目总览` 视图（`vewodQ07wm`） | `core.py`、`sync.py`、`.gitignore`、`sync.yml`、`README.md` | 本次更新 |
