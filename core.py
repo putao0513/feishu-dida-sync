@@ -1040,6 +1040,8 @@ def _sync_dida_completions_to_bitable(rows, mapping, run=False):
         rid = row["record_id"]
         if "有效" not in _as_values(row.get(f["disposition"])):
             continue
+        if "仅知悉" in _as_values(row.get(f.get("role", "参与角色"))):
+            continue
         if "已完成" in _as_values(row.get(f["status"])):
             continue
         tid = (mapping.get(rid) or {}).get("taskId")
@@ -1108,8 +1110,10 @@ def sync_once(run=False, limit=0):
     active_ids = set()
     for row in rows:
         rid = row["record_id"]
-        # 只把处置状态为“有效”的飞书记录保留在滴答；状态“已完成”仍是有效任务。
+        # 只把处置状态为“有效”且非“仅知悉”的飞书记录保留在滴答；状态“已完成”仍是有效任务。
         if "有效" not in _as_values(row.get(c["fields"]["disposition"])):
+            continue
+        if "仅知悉" in _as_values(row.get(c["fields"].get("role", "参与角色"))):
             continue
         active_ids.add(rid)
         if not (row.get(c["fields"]["title"]) or "").strip():
@@ -1304,6 +1308,8 @@ def build_daily_digest():
 
     for row in rows:
         if "有效" not in _as_values(row.get(f["disposition"])):
+            continue
+        if "仅知悉" in _as_values(row.get(f.get("role", "参与角色"))):
             continue
         title = (row.get(f["title"]) or "").strip()
         if not title:
