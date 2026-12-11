@@ -958,7 +958,13 @@ def build_task(row, task_id=None):
     pri = row.get(f["priority"]) or []
     if isinstance(pri, str):
         pri = [pri]
+    status_vals = _as_values(row.get(f["status"]))
+    is_hold = "暂挂" in status_vals
+    if is_hold and not title.startswith("[暂挂]"):
+        title = "[暂挂] " + title
     tags = []
+    if is_hold:
+        tags.append("暂挂")
     if is_prd:
         tags.append("PRD")
     if matched_proj and matched_proj.get("tag"):
@@ -973,13 +979,15 @@ def build_task(row, task_id=None):
         "title": title,
         "content": desc,
         "priority": s["priority_map"].get(pri[0] if pri else "", 0),
-        "status": 2 if "已完成" in _as_values(row.get(f["status"])) else 0,
+        "status": 2 if "已完成" in status_vals else 0,
         "projectId": s["project_id"],
     }
     if tags:
         task["tags"] = tags
-    if row.get(f["due"]):
+    if row.get(f["due"]) and not is_hold:
         task["dueDate"] = normalize_due(row[f["due"]])
+    elif is_hold and task_id:
+        task["dueDate"] = None  # 暂挂期间清除滴答到期日免弹逾期红字，恢复后自动还原
     if task_id:
         task["id"] = task_id  # 滴答 OpenAPI 更新任务时 body 的 id 为必填
     return task
@@ -1291,7 +1299,7 @@ def build_daily_digest():
     ptypes = c.get("project_types") or {}
 
     overdue, due_today, prds, proj_items = [], [], [], []
-    todo_cnt = doing_cnt = done_week_cnt = 0
+    todo_cnt = doing_cnt = done_week_cnt = hold_cnt = 0
     done_durations = []
 
     for row in rows:
@@ -1303,8 +1311,13 @@ def build_daily_digest():
         rtypes = _as_values(row.get(f["record_type"]))
         status_vals = _as_values(row.get(f["status"]))
         is_done = "已完成" in status_vals
+        is_hold = "暂挂" in status_vals
         is_prd = "PRD 管理" in rtypes
         matched_proj = next((ptypes[rt] for rt in rtypes if rt in ptypes), None)
+
+        if is_hold and not (matched_proj and matched_proj.get("is_note")):
+            hold_cnt += 1
+            continue
 
         if is_prd:
             stage = (_as_values(row.get(f["prd_stage"])) or ["未填"])[0]
@@ -1382,6 +1395,8 @@ def build_daily_digest():
 
     avg_txt = "，平均耗时 %.1f 天" % (sum(done_durations) / len(done_durations)) if done_durations else ""
     lines.append("\n📋 日常待办：待办 %d · 进行中 %d · 近 7 天完成 %d%s" % (todo_cnt, doing_cnt, done_week_cnt, avg_txt))
+    if hold_cnt:
+        lines.append("⏸️ 暂挂箱：%d 项（暂不计入逾期与活跃推进）" % hold_cnt)
     lines.append("工作台：" + c["base_url"])
     return {
         "date": today.isoformat(),
@@ -1392,6 +1407,7 @@ def build_daily_digest():
         "todo_count": todo_cnt,
         "doing_count": doing_cnt,
         "done_week_count": done_week_cnt,
+        "hold_count": hold_cnt,
         "message": "\n".join(lines),
     }
 
